@@ -114,7 +114,7 @@ object Typesetter {
             // Out-of-scope types only (side_text). Free text (floating, detector
             // text_free) is typeset inside its own extent box (BACKLOG:13).
             // A RESTORED unit keeps its original Japanese: never drawn over.
-            if (bubble.isNonBalloon || bubble.isRestored) continue
+            if (bubble.isNonBalloon || bubble.isLabel || bubble.isRestored) continue
 
             val rawText = bubble.translated.ifBlank { bubble.text }
             if (rawText.isBlank()) continue
@@ -303,6 +303,75 @@ object Typesetter {
             strokeLayout.draw(canvas)
             optimalLayout.draw(canvas)
             canvas.restore()
+        }
+
+        // LABEL units: English as numbered TL NOTEs in clear page margins
+        // only (MarginNotes). The label's own pixels are never touched —
+        // labels were excluded from wipe and from the in-place loop above.
+        // A label with no qualifying margin is left undrawn and logged:
+        // reporting the page beats squeezing text over art.
+        val labelBubbles = bubbles.filter { it.visible && it.isLabel && !it.isRestored }
+        if (labelBubbles.isNotEmpty()) {
+            val notePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.BLACK
+                setTypeface(typeface)
+                textSize = (MarginNotes.NOTE_FONT_FRACTION_OF_PAGE * max(bmpW, bmpH)).coerceAtLeast(10f)
+            }
+            fun inkFraction(r: MarginNotes.RectF): Double {
+                val x1 = (r.x1 * bmpW).toInt().coerceIn(0, bmpW - 1)
+                val y1 = (r.y1 * bmpH).toInt().coerceIn(0, bmpH - 1)
+                val x2 = (r.x2 * bmpW).toInt().coerceIn(x1 + 1, bmpW)
+                val y2 = (r.y2 * bmpH).toInt().coerceIn(y1 + 1, bmpH)
+                var dark = 0L; var total = 0L
+                var y = y1
+                while (y < y2) {
+                    var x = x1
+                    while (x < x2) {
+                        val px = resultBitmap.getPixel(x, y)
+                        val lum = (Color.red(px) + Color.green(px) + Color.blue(px)) / 3
+                        if (lum < 200) dark++
+                        total++
+                        x += 2
+                    }
+                    y += 2
+                }
+                return if (total == 0L) 1.0 else dark.toDouble() / total.toDouble()
+            }
+            val placed = MarginNotes.place(
+                labels = labelBubbles,
+                noteWidthFor = { b ->
+                    val text = MarginNotes.noteText(labelBubbles.indexOf(b) + 1, b)
+                    (notePaint.measureText(text) / bmpW).coerceIn(0.10f, 0.46f)
+                },
+                inkFraction = ::inkFraction
+            )
+            for (placement in placed.placements) {
+                val b = labelBubbles.first { it.id == placement.bubbleId }
+                val text = MarginNotes.noteText(placement.number, b)
+                val r = placement.rect
+                canvas.save()
+                canvas.clipRect(r.x1 * bmpW, r.y1 * bmpH, r.x2 * bmpW, r.y2 * bmpH)
+                val x = r.x1 * bmpW
+                var y = r.y1 * bmpH + notePaint.textSize
+                val maxW = ((r.x2 - r.x1) * bmpW).toInt().coerceAtLeast(16)
+                val words = text.split(Regex("\\s+"))
+                var line = ""
+                fun flush() {
+                    if (line.isNotBlank()) { canvas.drawText(line, x, y, notePaint); y += notePaint.textSize * 1.15f; line = "" }
+                }
+                for (word in words) {
+                    val trial = if (line.isBlank()) word else "$line $word"
+                    if (notePaint.measureText(trial) > maxW && line.isNotBlank()) { flush(); line = word } else line = trial
+                }
+                flush()
+                canvas.restore()
+            }
+            if (placed.unplacedIds.isNotEmpty()) {
+                android.util.Log.w(
+                    "Typesetter",
+                    "LABEL margin notes unplaced (no clear margin qualifies): ids=${placed.unplacedIds} — page must be reported, not squeezed over art"
+                )
+            }
         }
 
         TypesetResult(resultBitmap, outcomes)

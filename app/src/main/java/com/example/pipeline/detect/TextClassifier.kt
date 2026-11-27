@@ -40,6 +40,14 @@ object TextClassifier {
             return TextClass.SKIP
         }
 
+        // Diagram label (explicit "label" type, e.g. text under a drawing):
+        // translated as a margin TL NOTE, never wiped/typeset in place.
+        // Keyed on the explicit type, never guessed from text shape — a
+        // guessed label would silently un-translate real dialogue.
+        if (bubble.type.equals("label", ignoreCase = true)) {
+            return TextClass.LABEL
+        }
+
         val text = bubble.text.trim()
         if (text.isEmpty() || text.none { it.isLetterOrDigit() }) {
             return TextClass.SKIP

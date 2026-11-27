@@ -61,7 +61,7 @@ object WipeGate {
         }
         val out = mutableListOf<SkipViolation>()
         for (b in bubbles) {
-            if (b.textClass != TextClass.SKIP) continue
+            if (b.textClass != TextClass.SKIP && b.textClass != TextClass.LABEL) continue
             val (x1, y1, x2, y2) = boxPx(b, w, h)
             var changed = 0
             for (y in y1 until y2) for (x in x1 until x2) {
@@ -77,7 +77,7 @@ object WipeGate {
         original: IntArray, rendered: IntArray, w: Int, h: Int, bubbles: List<Bubble>
     ): List<String> {
         val violations = skipViolations(original, rendered, w, h, bubbles).associateBy { it.unitId }
-        return bubbles.filter { it.textClass == TextClass.SKIP }.map { b ->
+        return bubbles.filter { it.textClass == TextClass.SKIP || it.textClass == TextClass.LABEL }.map { b ->
             val v = violations[b.id]
             if (v == null) "SKIP-GATE unit ${b.id}: PASS bit-identical"
             else "SKIP-GATE unit ${b.id}: FAIL changedPixels=${v.changedPixels}"

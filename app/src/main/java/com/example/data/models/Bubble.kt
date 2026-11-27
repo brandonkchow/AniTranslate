@@ -6,7 +6,8 @@ import org.json.JSONObject
 enum class TextClass {
     DIALOGUE,
     INFO,
-    SKIP
+    SKIP,
+    LABEL
 }
 
 /**
@@ -53,6 +54,14 @@ data class Bubble(
      */
     val isNonBalloon: Boolean
         get() = type.lowercase() in NON_BALLOON_TYPES || textClass == TextClass.SKIP
+
+    /**
+     * A diagram label (Commander ruling 2026-11-27): translated, but never
+     * wiped or typeset in place — its English is drawn as a numbered TL
+     * NOTE in a clear page margin by the typesetter (MarginNotes).
+     */
+    val isLabel: Boolean
+        get() = textClass == TextClass.LABEL
 
     /** A unit the Commander restored by tap: excluded from wipe and typeset on every re-derivation. */
     val isRestored: Boolean
