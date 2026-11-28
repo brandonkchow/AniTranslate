@@ -131,16 +131,19 @@ object Typesetter {
             val rightPx: Float
             val bottomPx: Float
             if (enclosure != null) {
+                val rect = enclosureMap.interiorRect(enclosure)
                 if (enclosureMap.width == bmpW && enclosureMap.height == bmpH) {
-                    leftPx = enclosure.pixelBounds[0].toFloat()
-                    topPx = enclosure.pixelBounds[1].toFloat()
-                    rightPx = (enclosure.pixelBounds[2] + 1).toFloat()
-                    bottomPx = (enclosure.pixelBounds[3] + 1).toFloat()
+                    leftPx = rect[0].toFloat()
+                    topPx = rect[1].toFloat()
+                    rightPx = (rect[2] + 1).toFloat()
+                    bottomPx = (rect[3] + 1).toFloat()
                 } else {
-                    leftPx = enclosure.normalizedBounds[0] * bmpW
-                    topPx = enclosure.normalizedBounds[1] * bmpH
-                    rightPx = enclosure.normalizedBounds[2] * bmpW
-                    bottomPx = enclosure.normalizedBounds[3] * bmpH
+                    val scaleX = bmpW.toFloat() / enclosureMap.width
+                    val scaleY = bmpH.toFloat() / enclosureMap.height
+                    leftPx = rect[0] * scaleX
+                    topPx = rect[1] * scaleY
+                    rightPx = (rect[2] + 1) * scaleX
+                    bottomPx = (rect[3] + 1) * scaleY
                 }
             } else {
                 if (enclosureMap != null) {

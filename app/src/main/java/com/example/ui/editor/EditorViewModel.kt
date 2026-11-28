@@ -13,7 +13,10 @@ import com.example.data.models.TextClass
 import com.example.data.models.UnitState
 import com.example.pipeline.image.ImageScaler
 import com.example.pipeline.typeset.Typesetter
+import com.example.pipeline.wipe.BubbleInterior
+import com.example.pipeline.wipe.EnclosureMap
 import com.example.utils.MediaStoreExporter
+import com.example.utils.RunLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,6 +65,9 @@ class EditorViewModel(
 
     private val _eventFlow = MutableSharedFlow<EditorEvent>()
     val eventFlow: SharedFlow<EditorEvent> = _eventFlow.asSharedFlow()
+
+    private var cachedEnclosureKey: Triple<Long, Int, Int>? = null
+    private var cachedEnclosureMap: EnclosureMap? = null
 
     init {
         loadPage(pageId)
@@ -192,9 +198,43 @@ class EditorViewModel(
                 val context = getApplication<Application>()
                 val origBmp = ImageScaler.loadBitmapFromFile(origFile) ?: return@withContext
 
+                val encKey = Triple(page.id, origBmp.width, origBmp.height)
+                val pageEnclosureMap = if (cachedEnclosureKey == encKey) {
+                    cachedEnclosureMap
+                } else {
+                    try {
+                        val pagePx = IntArray(origBmp.width * origBmp.height)
+                        origBmp.getPixels(pagePx, 0, origBmp.width, 0, 0, origBmp.width, origBmp.height)
+                        val pageLum = FloatArray(pagePx.size) { BubbleInterior.luminance(pagePx[it]) }
+                        EnclosureMap.build(pageLum, origBmp.width, origBmp.height).also {
+                            cachedEnclosureKey = encKey
+                            cachedEnclosureMap = it
+                        }
+                    } catch (t: Throwable) {
+                        RunLogger.logPageEvent(
+                            context, page.jobId, page.pageIndex, "ENCLOSURE_MAP",
+                            "Enclosure measurement failed (${t.message}) — merge and wipe fall back to box-only."
+                        )
+                        null
+                    }
+                }
+
                 // Wipe: mask wipe only; null fails closed with the named
                 // message and aborts the re-render, keeping prior state.
-                val wipedBmp = com.example.pipeline.wipe.MaskWiper.wipeBubbles(context, origBmp, bubbles) ?: run {
+                val wipedBmp = com.example.pipeline.wipe.MaskWiper.wipeBubbles(
+                    context,
+                    origBmp,
+                    bubbles,
+                    enclosureMap = pageEnclosureMap,
+                    onUnclipped = { unclipped ->
+                        if (unclipped.isNotEmpty()) {
+                            RunLogger.logPageEvent(
+                                context, page.jobId, page.pageIndex, "ENCLOSURE_CLIP",
+                                "Unclipped wipe units (no closed enclosure): $unclipped"
+                            )
+                        }
+                    }
+                ) ?: run {
                     _uiState.update { it.copy(isRendering = false) }
                     _eventFlow.emit(EditorEvent.ShowMessage(com.example.pipeline.wipe.CtdModelManager.UNAVAILABLE_MESSAGE))
                     return@withContext
@@ -210,7 +250,14 @@ class EditorViewModel(
                 ImageScaler.saveBitmapPng(wipedBmp, wipedFile)
 
                 // Typeset
-                val finalBmp = Typesetter.typesetBubbles(context, wipedBmp, bubbles).bitmap
+                val typeset = Typesetter.typesetBubbles(context, wipedBmp, bubbles, enclosureMap = pageEnclosureMap)
+                if (typeset.unclippedUnitIds.isNotEmpty()) {
+                    RunLogger.logPageEvent(
+                        context, page.jobId, page.pageIndex, "ENCLOSURE_CLIP",
+                        "Unclipped typeset units (no closed enclosure): ${typeset.unclippedUnitIds}"
+                    )
+                }
+                val finalBmp = typeset.bitmap
                 val finalFile = File(context.cacheDir, "final_${page.id}.png")
                 ImageScaler.saveBitmapPng(finalBmp, finalFile)
 

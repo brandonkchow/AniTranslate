@@ -152,9 +152,96 @@ class EnclosureMap private constructor(
         return if (scaleOk) found else null
     }
 
+    /**
+     * Derive an axis-aligned interior layout rectangle `[minX, minY, maxX, maxY]` (inclusive pixel
+     * coordinates) inside [enclosure] by shrinking symmetrically from [Enclosure.pixelBounds] while
+     * keeping the centre fixed, until the corners and at least [INTERIOR_RECT_BORDER_PASS_RATE]
+     * (99%) of the candidate rectangle's border pixels lie inside `enclosure.id`.
+     *
+     * Bounded by [INTERIOR_RECT_MAX_ITERATIONS] and a minimum-size floor of [MIN_INTERIOR_RECT_PX];
+     * if the floor is reached first, returns the smallest rectangle tried so the caller's
+     * shrink-to-fit font logic can handle it.
+     */
+    fun interiorRect(enclosure: Enclosure): IntArray {
+        var left = enclosure.pixelBounds[0].coerceIn(0, width - 1)
+        var top = enclosure.pixelBounds[1].coerceIn(0, height - 1)
+        var right = enclosure.pixelBounds[2].coerceIn(left, width - 1)
+        var bottom = enclosure.pixelBounds[3].coerceIn(top, height - 1)
+
+        val initW = right - left + 1
+        val initH = bottom - top + 1
+        val stepX = max(1, initW / 64)
+        val stepY = max(1, initH / 64)
+        val minW = minOf(MIN_INTERIOR_RECT_PX, initW)
+        val minH = minOf(MIN_INTERIOR_RECT_PX, initH)
+
+        for (iter in 0 until INTERIOR_RECT_MAX_ITERATIONS) {
+            if (cornersInside(left, top, right, bottom, enclosure.id) &&
+                borderInsideFraction(left, top, right, bottom, enclosure.id) >= INTERIOR_RECT_BORDER_PASS_RATE
+            ) {
+                break
+            }
+            val curW = right - left + 1
+            val curH = bottom - top + 1
+            val canShrinkX = curW - 2 * stepX >= minW
+            val canShrinkY = curH - 2 * stepY >= minH
+            if (!canShrinkX && !canShrinkY) {
+                val nextL = if (curW > minW) left + (curW - minW) / 2 else left
+                val nextR = if (curW > minW) nextL + minW - 1 else right
+                val nextT = if (curH > minH) top + (curH - minH) / 2 else top
+                val nextB = if (curH > minH) nextT + minH - 1 else bottom
+                left = nextL
+                right = nextR
+                top = nextT
+                bottom = nextB
+                break
+            }
+            if (canShrinkX) {
+                left += stepX
+                right -= stepX
+            }
+            if (canShrinkY) {
+                top += stepY
+                bottom -= stepY
+            }
+        }
+        return intArrayOf(left, top, right, bottom)
+    }
+
+    private fun cornersInside(left: Int, top: Int, right: Int, bottom: Int, id: Int): Boolean =
+        enclosureIds[top * width + left] == id &&
+            enclosureIds[top * width + right] == id &&
+            enclosureIds[bottom * width + left] == id &&
+            enclosureIds[bottom * width + right] == id
+
+    private fun borderInsideFraction(left: Int, top: Int, right: Int, bottom: Int, id: Int): Double {
+        var total = 0
+        var inside = 0
+        for (x in left..right) {
+            total += 2
+            if (enclosureIds[top * width + x] == id) inside++
+            if (enclosureIds[bottom * width + x] == id) inside++
+        }
+        for (y in (top + 1) until bottom) {
+            total += 2
+            if (enclosureIds[y * width + left] == id) inside++
+            if (enclosureIds[y * width + right] == id) inside++
+        }
+        return if (total == 0) 0.0 else inside.toDouble() / total
+    }
+
     companion object {
         /** Minimum paper pixels for a connected component to qualify as a candidate bubble. */
         private const val MIN_ENCLOSURE_PAPER = 200
+
+        /** Minimum width/height (px) floor when shrinking an enclosure interior rect. */
+        private const val MIN_INTERIOR_RECT_PX = 24
+
+        /** Maximum symmetric shrink steps when deriving an enclosure interior rect. */
+        private const val INTERIOR_RECT_MAX_ITERATIONS = 40
+
+        /** Required fraction of candidate border pixels inside the enclosure id. */
+        private const val INTERIOR_RECT_BORDER_PASS_RATE = 0.99
 
         /** Probes per axis used to decide which enclosure owns a detector box: [VOTE_GRID]² total. */
         private const val VOTE_GRID = 7
