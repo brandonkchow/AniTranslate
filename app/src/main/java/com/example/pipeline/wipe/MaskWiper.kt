@@ -45,7 +45,9 @@ object MaskWiper {
         context: Context,
         sourceBitmap: Bitmap,
         bubbles: List<Bubble>,
-        tierOverride: WipeTier? = null
+        tierOverride: WipeTier? = null,
+        enclosureMap: EnclosureMap? = null,
+        onUnclipped: ((List<Int>) -> Unit)? = null
     ): Bitmap? = withContext(Dispatchers.Default) {
         val ctdManager = CtdModelManager.getInstance(context)
         if (!ctdManager.isDownloaded) ctdManager.ensureReady()
@@ -55,14 +57,32 @@ object MaskWiper {
         val active = bubbles.filter { it.visible && !it.isNonBalloon && !it.isRestored }
         if (active.isEmpty()) return@withContext sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
         val boxes = active.map { floatArrayOf(it.x1, it.y1, it.x2, it.y2) }
+        val unitIds = active.map { it.id }
         val srcPx = IntArray(w * h)
         sourceBitmap.getPixels(srcPx, 0, w, 0, 0, w, h)
-        val erase = MaskComposite.eraseMask(seg, w, h, boxes)
-        // Safety net: glyph-scaled interior ink components the learned
-        // mask scored below threshold (page-09 id11 dash) are erased by
-        // the component rule; edge-touching and art-sized blobs survive.
-        val missed = MaskComposite.interiorComponentMask(srcPx, w, h, boxes)
-        for (i in erase.indices) if (missed[i]) erase[i] = true
+        val resolvedEnclosureMap = if (enclosureMap != null && enclosureMap.width == w && enclosureMap.height == h) {
+            enclosureMap
+        } else {
+            EnclosureMap.build(
+                FloatArray(w * h) { BubbleInterior.luminance(srcPx[it]) },
+                w,
+                h
+            )
+        }
+        val clippedResult = MaskComposite.eraseMaskClipped(
+            seg = seg,
+            pixels = srcPx,
+            w = w,
+            h = h,
+            boxes = boxes,
+            unitIds = unitIds,
+            enclosureMap = resolvedEnclosureMap
+        )
+        if (clippedResult.unclippedUnitIds.isNotEmpty()) {
+            Log.i(TAG, "Unclipped wipe units (no enclosure): ${clippedResult.unclippedUnitIds}")
+        }
+        onUnclipped?.invoke(clippedResult.unclippedUnitIds)
+        val erase = clippedResult.erase
         if (erase.none { it }) return@withContext sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
 
         val tier = tierOverride ?: resolvedTier(context)

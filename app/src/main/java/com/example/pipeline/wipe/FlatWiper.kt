@@ -18,7 +18,9 @@ object FlatWiper {
 
     suspend fun wipeBubbles(
         sourceBitmap: Bitmap,
-        bubbles: List<Bubble>
+        bubbles: List<Bubble>,
+        enclosureMap: EnclosureMap? = null,
+        onUnclipped: ((List<Int>) -> Unit)? = null
     ): Bitmap = withContext(Dispatchers.Default) {
         val resultBitmap = sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
 
@@ -26,9 +28,18 @@ object FlatWiper {
         val bmpHeight = sourceBitmap.height
         val densityScale = max(1.0f, max(bmpWidth, bmpHeight) / 1000f)
 
-        // Box-only wipe (wipe-reset, Commander 2026-11-16): no enclosure geometry
-        // feeds the wipe. EnclosureMap still serves BubbleTextMerger upstream in
-        // PagePipeline; the wipe's repaint region is the detector box, full stop.
+        val resolvedEnclosureMap = if (enclosureMap != null && enclosureMap.width == bmpWidth && enclosureMap.height == bmpHeight) {
+            enclosureMap
+        } else {
+            val pagePx = IntArray(bmpWidth * bmpHeight)
+            sourceBitmap.getPixels(pagePx, 0, bmpWidth, 0, 0, bmpWidth, bmpHeight)
+            EnclosureMap.build(
+                FloatArray(bmpWidth * bmpHeight) { BubbleInterior.luminance(pagePx[it]) },
+                bmpWidth,
+                bmpHeight
+            )
+        }
+        val unclippedIds = mutableListOf<Int>()
 
         for (bubble in bubbles) {
             if (!bubble.visible) continue
@@ -107,16 +118,41 @@ object FlatWiper {
             )
 
             // Wipe 1b: repaint only the floating components the plan erased,
-            // each pixel with its nearest surviving colour. Border-touching
-            // ink (the outline) is not in the wipe mask and survives. When no
-            // floating ink was found the box is left exactly as drawn — there
-            // is no sampled flat fill and no fitted-shape interior fallback.
+            // clipped to the unit's measured enclosure when one exists.
+            // Border-touching ink (the outline) is not in the wipe mask and
+            // survives. When no enclosure is found, keep box-only behaviour and
+            // record the unit id as unclipped.
+            val enc = resolvedEnclosureMap.findEnclosureForBox(
+                listOf(bubble.x1, bubble.y1, bubble.x2, bubble.y2)
+            )
+            if (enc == null) {
+                unclippedIds.add(bubble.id)
+            }
             if (plan.usedInkMask) {
-                BubbleInkMask.repaintNearest(boxPixels, boxW, boxH, plan.wipe, sampledColor)
-                resultBitmap.setPixels(boxPixels, 0, boxW, leftPx, topPx, boxW, boxH)
+                val clippedWipe = if (enc != null) {
+                    BooleanArray(boxW * boxH) { idx ->
+                        if (!plan.wipe[idx]) {
+                            false
+                        } else {
+                            val gx = leftPx + (idx % boxW)
+                            val gy = topPx + (idx / boxW)
+                            resolvedEnclosureMap.enclosureIds[gy * bmpWidth + gx] == enc.id
+                        }
+                    }
+                } else {
+                    plan.wipe
+                }
+                if (clippedWipe.any { it }) {
+                    BubbleInkMask.repaintNearest(boxPixels, boxW, boxH, clippedWipe, sampledColor)
+                    resultBitmap.setPixels(boxPixels, 0, boxW, leftPx, topPx, boxW, boxH)
+                }
             }
         }
 
+        if (unclippedIds.isNotEmpty()) {
+            android.util.Log.i("FlatWiper", "Unclipped wipe units (no enclosure): $unclippedIds")
+        }
+        onUnclipped?.invoke(unclippedIds)
         resultBitmap
     }
 }

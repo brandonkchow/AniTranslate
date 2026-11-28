@@ -10,6 +10,7 @@ import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import com.example.data.models.Bubble
+import com.example.pipeline.wipe.EnclosureMap
 import com.example.utils.FontHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -43,7 +44,8 @@ object Typesetter {
 
     data class TypesetResult(
         val bitmap: Bitmap,
-        val outcomes: Map<Int, LayoutOutcome>
+        val outcomes: Map<Int, LayoutOutcome>,
+        val unclippedUnitIds: List<Int> = emptyList()
     )
 
     /**
@@ -96,12 +98,14 @@ object Typesetter {
     suspend fun typesetBubbles(
         context: Context,
         wipedBitmap: Bitmap,
-        bubbles: List<Bubble>
+        bubbles: List<Bubble>,
+        enclosureMap: EnclosureMap? = null
     ): TypesetResult = withContext(Dispatchers.Default) {
         val resultBitmap = wipedBitmap.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = Canvas(resultBitmap)
         val typeface = FontHelper.getComicTypeface(context)
         val outcomes = mutableMapOf<Int, LayoutOutcome>()
+        val unclippedUnitIds = mutableListOf<Int>()
 
         val bmpW = wipedBitmap.width
         val bmpH = wipedBitmap.height
@@ -119,10 +123,34 @@ object Typesetter {
             val rawText = bubble.translated.ifBlank { bubble.text }
             if (rawText.isBlank()) continue
 
-            val leftPx = bubble.x1 * bmpW
-            val topPx = bubble.y1 * bmpH
-            val rightPx = bubble.x2 * bmpW
-            val bottomPx = bubble.y2 * bmpH
+            val enclosure = enclosureMap?.findEnclosureForBox(
+                listOf(bubble.x1, bubble.y1, bubble.x2, bubble.y2)
+            )
+            val leftPx: Float
+            val topPx: Float
+            val rightPx: Float
+            val bottomPx: Float
+            if (enclosure != null) {
+                if (enclosureMap.width == bmpW && enclosureMap.height == bmpH) {
+                    leftPx = enclosure.pixelBounds[0].toFloat()
+                    topPx = enclosure.pixelBounds[1].toFloat()
+                    rightPx = (enclosure.pixelBounds[2] + 1).toFloat()
+                    bottomPx = (enclosure.pixelBounds[3] + 1).toFloat()
+                } else {
+                    leftPx = enclosure.normalizedBounds[0] * bmpW
+                    topPx = enclosure.normalizedBounds[1] * bmpH
+                    rightPx = enclosure.normalizedBounds[2] * bmpW
+                    bottomPx = enclosure.normalizedBounds[3] * bmpH
+                }
+            } else {
+                if (enclosureMap != null) {
+                    unclippedUnitIds.add(bubble.id)
+                }
+                leftPx = bubble.x1 * bmpW
+                topPx = bubble.y1 * bmpH
+                rightPx = bubble.x2 * bmpW
+                bottomPx = bubble.y2 * bmpH
+            }
 
             val boxWidth = (rightPx - leftPx).coerceAtLeast(24f)
             val boxHeight = (bottomPx - topPx).coerceAtLeast(24f)
@@ -305,7 +333,10 @@ object Typesetter {
             canvas.restore()
         }
 
-        TypesetResult(resultBitmap, outcomes)
+        if (unclippedUnitIds.isNotEmpty()) {
+            android.util.Log.i("Typesetter", "Unclipped typeset units (no enclosure): $unclippedUnitIds")
+        }
+        TypesetResult(resultBitmap, outcomes, unclippedUnitIds)
     }
 
     /** The one word-break decision for a unit: every drawn layout uses it. */

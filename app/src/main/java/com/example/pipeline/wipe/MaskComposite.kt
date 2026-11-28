@@ -155,6 +155,76 @@ object MaskComposite {
         return out
     }
 
+    /** Result of [eraseMaskClipped]: clipped erase mask plus unit IDs that had no enclosure. */
+    data class ClippedEraseResult(
+        val erase: BooleanArray,
+        val unclippedUnitIds: List<Int>
+    )
+
+    /**
+     * Allowed wipe region per unit: detector box intersected with the unit's
+     * measured enclosure id grid. When no enclosure is found for a unit, its
+     * full detector box is kept (current behaviour) and its id is recorded in
+     * the returned unclipped list.
+     */
+    fun allowedRegionMask(
+        w: Int,
+        h: Int,
+        boxes: List<FloatArray>,
+        unitIds: List<Int>,
+        enclosureMap: EnclosureMap?
+    ): Pair<BooleanArray, List<Int>> {
+        val allowed = BooleanArray(w * h)
+        val unclipped = mutableListOf<Int>()
+        val matchingMap = enclosureMap?.takeIf { it.width == w && it.height == h }
+        for (idx in boxes.indices) {
+            val b = boxes[idx]
+            val unitId = unitIds.getOrElse(idx) { idx + 1 }
+            val enc = matchingMap?.findEnclosureForBox(listOf(b[0], b[1], b[2], b[3]))
+            if (enc == null) {
+                unclipped.add(unitId)
+            }
+            val x1 = (b[0] * w).toInt().coerceIn(0, w)
+            val x2 = (b[2] * w).toInt().coerceIn(0, w)
+            val y1 = (b[1] * h).toInt().coerceIn(0, h)
+            val y2 = (b[3] * h).toInt().coerceIn(0, h)
+            val encId = enc?.id
+            for (y in y1 until y2) {
+                val rowOff = y * w
+                for (x in x1 until x2) {
+                    val p = rowOff + x
+                    if (encId == null || matchingMap.enclosureIds[p] == encId) {
+                        allowed[p] = true
+                    }
+                }
+            }
+        }
+        return allowed to unclipped
+    }
+
+    /**
+     * Erase mask clipped to each unit's measured enclosure:
+     * erase = currentErase AND (pixel inside the unit's enclosure id grid).
+     * Intersection only — never expands beyond the unit's detector box.
+     */
+    fun eraseMaskClipped(
+        seg: BooleanArray,
+        pixels: IntArray?,
+        w: Int,
+        h: Int,
+        boxes: List<FloatArray>,
+        unitIds: List<Int>,
+        enclosureMap: EnclosureMap?
+    ): ClippedEraseResult {
+        val dil = dilate(seg, w, h)
+        val (allowed, unclipped) = allowedRegionMask(w, h, boxes, unitIds, enclosureMap)
+        val missed = if (pixels != null) interiorComponentMask(pixels, w, h, boxes) else null
+        val erase = BooleanArray(w * h) { i ->
+            allowed[i] && (dil[i] || (missed != null && missed[i]))
+        }
+        return ClippedEraseResult(erase, unclipped)
+    }
+
     /** Copy [fill] over [base] only where [erase] is set. */
     fun compositeOnlyMasked(base: IntArray, fill: IntArray, erase: BooleanArray): IntArray =
         IntArray(base.size) { i -> if (erase[i]) fill[i] else base[i] }

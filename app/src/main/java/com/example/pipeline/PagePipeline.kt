@@ -208,6 +208,7 @@ class PagePipeline(
 
         // 2. Stage 1: Detect (OnnxBubbleDetector) + OCR (BaberuOcrReader)
         var bubbles = currentPage.getBubbles()
+        var pageEnclosureMap: com.example.pipeline.wipe.EnclosureMap? = null
         if (bubbles.isEmpty() || currentPage.lastStageAttempted == "DETECT") {
             currentPage = currentPage.copy(status = PageStatus.DETECTING, lastStageAttempted = "DETECT", activeSlotName = "On-device (Baberu OCR)")
             onStatusUpdate(currentPage)
@@ -220,7 +221,7 @@ class PagePipeline(
             }
 
             // ---- Full-page enclosure measurement (classical CV, no model) ------------
-            val pageEnclosures: List<com.example.pipeline.wipe.EnclosureMap.Enclosure> = try {
+            pageEnclosureMap = try {
                 val pagePx = IntArray(workingBmp.width * workingBmp.height)
                 workingBmp.getPixels(pagePx, 0, workingBmp.width, 0, 0, workingBmp.width, workingBmp.height)
                 val pageLum = FloatArray(pagePx.size) { com.example.pipeline.wipe.BubbleInterior.luminance(pagePx[it]) }
@@ -228,13 +229,13 @@ class PagePipeline(
                     pageLum,
                     workingBmp.width,
                     workingBmp.height
-                ).enclosures
+                )
             } catch (t: Throwable) {
                 RunLogger.logPageEvent(
                     context, currentPage.jobId, currentPage.pageIndex, "ENCLOSURE_MAP",
                     "Enclosure measurement failed (${t.message}) — merge and wipe fall back to box-only."
                 )
-                emptyList()
+                null
             }
 
             // ---- On-device geometry (OnnxBubbleDetector is the sole geometry source) ----
@@ -384,7 +385,7 @@ class PagePipeline(
                     vlm = anchored.entries,
                     textBubbles = detectorTextBubbles,
                     floating = detectorFloating,
-                    enclosures = pageEnclosures,
+                    enclosures = pageEnclosureMap?.enclosures ?: emptyList(),
                     srcWidth = workingBmp.width,
                     srcHeight = workingBmp.height
                 ).filter { it.text.isNotBlank() }
@@ -643,10 +644,37 @@ class PagePipeline(
             return@withContext currentPage
         }
 
+        // Reuse the EnclosureMap already built in DETECT when dimensions match;
+        // otherwise build once for origBmp and share across wipe + typeset.
+        val wipeEnclosureMap = if (pageEnclosureMap != null &&
+            pageEnclosureMap.width == origBmp.width &&
+            pageEnclosureMap.height == origBmp.height
+        ) {
+            pageEnclosureMap
+        } else {
+            val pagePx = IntArray(origBmp.width * origBmp.height)
+            origBmp.getPixels(pagePx, 0, origBmp.width, 0, 0, origBmp.width, origBmp.height)
+            val pageLum = FloatArray(pagePx.size) { com.example.pipeline.wipe.BubbleInterior.luminance(pagePx[it]) }
+            com.example.pipeline.wipe.EnclosureMap.build(pageLum, origBmp.width, origBmp.height)
+        }
+
         // Mask wipe (Step 1, prompt 20261118): learned CTD mask, tier from
         // settings. Null means the mask path cannot run; fail the page
         // closed with the named message, never a silent component fallback.
-        val wipedBmp = com.example.pipeline.wipe.MaskWiper.wipeBubbles(context, origBmp, bubbles) ?: run {
+        val wipedBmp = com.example.pipeline.wipe.MaskWiper.wipeBubbles(
+            context,
+            origBmp,
+            bubbles,
+            enclosureMap = wipeEnclosureMap,
+            onUnclipped = { unclipped ->
+                if (unclipped.isNotEmpty()) {
+                    RunLogger.logPageEvent(
+                        context, currentPage.jobId, currentPage.pageIndex, "ENCLOSURE_CLIP",
+                        "Unclipped wipe units (no closed enclosure): $unclipped"
+                    )
+                }
+            }
+        ) ?: run {
             val msg = com.example.pipeline.wipe.CtdModelManager.UNAVAILABLE_MESSAGE
             currentPage = currentPage.copy(status = PageStatus.FAILED, errorMessage = msg)
             RunLogger.logPageEvent(context, currentPage.jobId, currentPage.pageIndex, "ERROR", "Wipe failed: $msg")
@@ -663,7 +691,13 @@ class PagePipeline(
         RunLogger.logPageEvent(context, currentPage.jobId, currentPage.pageIndex, "TYPESET_START", "Typesetting manga fonts & layout")
         onStatusUpdate(currentPage)
 
-        var typeset = Typesetter.typesetBubbles(context, wipedBmp, bubbles)
+        var typeset = Typesetter.typesetBubbles(context, wipedBmp, bubbles, enclosureMap = wipeEnclosureMap)
+        if (typeset.unclippedUnitIds.isNotEmpty()) {
+            RunLogger.logPageEvent(
+                context, currentPage.jobId, currentPage.pageIndex, "ENCLOSURE_CLIP",
+                "Unclipped typeset units (no closed enclosure): ${typeset.unclippedUnitIds}"
+            )
+        }
         var finalBmp = typeset.bitmap
         var currentOutcomes = typeset.outcomes
 
@@ -724,7 +758,7 @@ class PagePipeline(
                     }
                 }
                 if (!changed) break
-                typeset = Typesetter.typesetBubbles(context, wipedBmp, bubbles)
+                typeset = Typesetter.typesetBubbles(context, wipedBmp, bubbles, enclosureMap = wipeEnclosureMap)
                 // Acceptance was provisional: a shorter string can typeset
                 // worse. Revert any accepted unit whose new outcome is
                 // worse on measured axes, then re-typeset once more.
@@ -740,7 +774,7 @@ class PagePipeline(
                         context, currentPage.jobId, currentPage.pageIndex, "SPACE_RETRY",
                         "Round $round: reverted ${worse.size} rewording(s) that typeset worse: $worse"
                     )
-                    typeset = Typesetter.typesetBubbles(context, wipedBmp, bubbles)
+                    typeset = Typesetter.typesetBubbles(context, wipedBmp, bubbles, enclosureMap = wipeEnclosureMap)
                 }
                 finalBmp = typeset.bitmap
                 currentOutcomes = typeset.outcomes
