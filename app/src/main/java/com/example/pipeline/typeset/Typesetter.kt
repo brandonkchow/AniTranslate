@@ -346,6 +346,12 @@ object Typesetter {
                 inkFraction = ::inkFraction
             )
             for (placement in placed.placements) {
+                if (placement.isDistant) {
+                    android.util.Log.w(
+                        "Typesetter",
+                        "LABEL note ${placement.number} (id=${placement.bubbleId}) used ${placement.stripName} (dist=${placement.distanceToSubject})"
+                    )
+                }
                 val b = labelBubbles.first { it.id == placement.bubbleId }
                 val text = MarginNotes.noteText(placement.number, b)
                 val r = placement.rect
