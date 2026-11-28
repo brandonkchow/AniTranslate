@@ -28,11 +28,19 @@ import org.junit.runner.RunWith
 import java.io.File
 
 /**
- * Render proof driver (wuwei only): runs the 11 GT clean pages through the real
- * PagePipeline on this emulator. Translation slot points at a stub server on the
- * host (10.0.2.2:18712) that serves bench Gemini control translations matched by
- * Japanese text, with live agy fallback. No Gemini API key is used anywhere.
+ * Render proof driver (wuwei only): runs pages end to end through the real
+ * PagePipeline on this emulator. Translation slot points at the stub server on the
+ * host (10.0.2.2:18712) that serves bench/frozen control translations matched by
+ * Japanese text, with live agy fallback. No API key is used anywhere.
  * Finished pages are copied to external files dir for adb pull before teardown.
+ *
+ * Two page sources (one variable at a time):
+ *  - legacy: test assets "baberu_gt/clean" (the original 11 GT pages);
+ *    asserts exactly 11.
+ *  - external: -e pageList "004_....jpg,005_....jpg" naming files in -e pageDir
+ *    (default: <app filesDir>/input_pages, staged via run-as pipe; outputs
+ *    stay external for adb pull); asserts the count of the supplied list,
+ *    never a hardcoded number.
  */
 @RunWith(AndroidJUnit4::class)
 class PageRenderProofInstrumentedTest {
@@ -61,11 +69,40 @@ class PageRenderProofInstrumentedTest {
         ))
 
         val outDir = File(ctx.getExternalFilesDir(null), "anitranslate_out").apply { mkdirs() }
-        val allPages = testCtx.assets.list("baberu_gt/clean")?.sorted().orEmpty()
-        // Optional subset for warm reruns: -e renderPages page-05,page-09
-        val filter = InstrumentationRegistry.getArguments().getString("renderPages")
+        val args = InstrumentationRegistry.getArguments()
+        // External page list for trial sets (e.g. Bleach): -e pageList names files
+        // in -e pageDir (default <app filesDir>/input_pages, staged via run-as;
+        // external storage is not reliably listable from the app on this
+        // emulator, so inputs live in internal storage while outputs stay
+        // external for adb pull). Empty pageList keeps the legacy assets
+        // source and its count assertion.
+        val pageListArg = args.getString("pageList")
+        val externalNames: List<String> = pageListArg?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        val externalMode = externalNames.isNotEmpty()
+        val pageDir: File = if (externalMode) {
+            val dirArg = args.getString("pageDir")
+            if (dirArg.isNullOrBlank()) File(ctx.filesDir, "input_pages") else File(dirArg)
+        } else {
+            File(ctx.filesDir, "input_pages")
+        }
+        val allPages: List<String> = if (externalMode) {
+            val missing = externalNames.filter { !File(pageDir, it).exists() }
+            assertTrue(
+                "pageDir ${pageDir.absolutePath} missing inputs: $missing (have: ${pageDir.list()?.sorted()})",
+                missing.isEmpty()
+            )
+            externalNames
+        } else {
+            testCtx.assets.list("baberu_gt/clean")?.sorted().orEmpty()
+        }
+        // Optional subset for warm reruns: -e renderPages page-05,page-09 (or 004,009)
+        val filter = args.getString("renderPages")
         val pages = if (filter.isNullOrBlank()) allPages else allPages.filter { p -> filter.split(",").any { p.contains(it.trim()) } }
-        assertEquals("expected 11 clean pages", 11, allPages.size)
+        if (externalMode) {
+            assertEquals("expected all supplied external pages listed", externalNames.size, allPages.size)
+        } else {
+            assertEquals("expected 11 clean pages", 11, allPages.size)
+        }
 
         val pipeline = PagePipeline(ctx, KeyRouter(SlotStorage.getInstance(ctx)), GeminiClient(), OpenAiCompatibleClient())
         val summary = JSONArray()
@@ -77,13 +114,21 @@ class PageRenderProofInstrumentedTest {
         for (name in pages) {
             // Page identity comes from the file name, never from position in a
             // (possibly filtered) subset — a subset rerun must not renumber pages
-            // (BACKLOG:11 root cause in this driver).
+            // (BACKLOG:11 root cause in this driver). Legacy "page-NN" names and
+            // trial names with a leading number ("004_...") both parse.
             val pageNum = Regex("page-(\\d+)").find(name)?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("^(\\d{2,3})[_-]").find(name)?.groupValues?.get(1)?.toIntOrNull()
                 ?: throw AssertionError("cannot parse page number from $name")
             val pageTag = "page-${pageNum.toString().padStart(2, '0')}"
             val src = File(ctx.filesDir, "render_in_$name")
-            testCtx.assets.open("baberu_gt/clean/$name").use { input ->
-                src.outputStream().use { input.copyTo(it) }
+            if (externalMode) {
+                File(pageDir, name).inputStream().use { input ->
+                    src.outputStream().use { input.copyTo(it) }
+                }
+            } else {
+                testCtx.assets.open("baberu_gt/clean/$name").use { input ->
+                    src.outputStream().use { input.copyTo(it) }
+                }
             }
             val page = PageEntity(
                 id = 900L + (pageNum - 1), jobId = 777L, pageIndex = pageNum - 1,
