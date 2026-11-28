@@ -424,9 +424,9 @@ def box_to_px(box: List[float], w: int, h: int) -> Tuple[int, int, int, int]:
 
 # Measured glyph-extent + 4px even padding boxes (from page ink / CTD mask)
 MEASURED_RECALL_BOXES: Dict[Tuple[str, str], Tuple[str, List[float], str]] = {
-    ("004", "sheet-hair"): ("rec-sheet-hair", [0.6184, 0.6667, 0.8671, 0.7017], "NARRATION"),
-    ("004", "sheet-eyes"): ("rec-sheet-eyes", [0.6184, 0.6983, 0.8671, 0.7300], "NARRATION"),
-    ("004", "sheet-job"): ("rec-sheet-job", [0.6184, 0.7250, 0.8671, 0.7533], "NARRATION"),
+    ("004", "sheet-hair"): ("rec-sheet-hair", [0.6224, 0.6683, 0.8632, 0.7000], "NARRATION"),
+    ("004", "sheet-eyes"): ("rec-sheet-eyes", [0.6224, 0.6942, 0.8632, 0.7258], "NARRATION"),
+    ("004", "sheet-job"): ("rec-sheet-job", [0.6211, 0.7200, 0.8066, 0.7525], "NARRATION"),
     ("005", "miss-grunt"): ("rec-grunt", [0.3974, 0.0367, 0.5132, 0.1175], "DIALOGUE"),
     ("007", "miss-hmph"): ("rec-hmph", [0.5789, 0.7033, 0.6118, 0.7825], "DIALOGUE"),
     ("009", "miss-ah"): ("rec-ah", [0.6447, 0.8458, 0.6763, 0.8675], "DIALOGUE"),
@@ -507,10 +507,10 @@ def main() -> int:
     ]
 
     sweep_stats = {
-        "004": (12, 8, 14, "5 char-sheet lines (`det-14/15` unplaced LABELs; `sheet-hair/eyes/job` unboxed + skipped)"),
+        "004": (12, 9, 14, "5 char-sheet lines (`det-14/15` unplaced LABELs; `sheet-hair/eyes/job` unboxed + skipped)"),
         "005": (9, 8, 9, "`miss-grunt` (`おブッ`, detector bubble container `reg 1` with no text box + harness skipped)"),
         "007": (11, 10, 11, "`miss-hmph` (`ふ――…`, no detector box + harness skipped)"),
-        "009": (22, 21, 22, "`miss-ah` (`あ`, no detector box + harness skipped)"),
+        "009": (22, 21, 22, "`miss-ah` (`あ`, detector bubble container `reg 41` with no text box + harness skipped)"),
         "011": (24, 23, 24, "`miss-what` (`何っ!!`, no detector box for upper-left lobe + harness skipped)"),
         "012": (2, 2, 2, "none"),
     }
@@ -523,7 +523,7 @@ def main() -> int:
         "",
         "## Recommended App-Stage Fix (No App Edit in REC01)",
         "",
-        "1. **Container-without-text fallback (fixes 005 `reg 1`):** In the detector post-pass (`GeminiClient` / `PagePipeline`), any `bubble` reg containing zero `text_bubble` regs above threshold should emit a fallback text unit clipped to that `bubble`'s `EnclosureMap` interior (or run a local CTD ink-component box inside the bubble).",
+        "1. **Container-without-text fallback (fixes 005 `reg 1`, 009 `reg 41`):** In the detector post-pass (`GeminiClient` / `PagePipeline`), any `bubble` reg containing zero `text_bubble` regs above threshold should emit a fallback text unit clipped to that `bubble`'s `EnclosureMap` interior (or run a local CTD ink-component box inside the bubble).",
         "2. **Small-bubble / free-text recall pass (fixes 004 `sheet-*`, 007 `ふ――…`, 011 `何っ!!`):** Run a lightweight CTD-component grouping pass outside existing `text_bubble`/`text_free` boxes (gated by `EnclosureMap` or panel-crop VLM verification) so unboxed speech/sheet lines are promoted to first-class units rather than dropped.",
         "3. **Character-sheet `LABEL` vs `NARRATION` routing (fixes 004 `det-14/15`):** Only route `LABEL` to margin notes when clear margin strips exist; otherwise fall back to in-place `NARRATION`/info rendering instead of silently dropping all lines.",
         "",
