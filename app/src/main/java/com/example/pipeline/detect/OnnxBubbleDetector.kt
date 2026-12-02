@@ -99,7 +99,7 @@ class OnnxBubbleDetector(private val context: Context) {
      * Boxes are normalized to 0..1 against the source image, ordered in manga reading
      * order (top-to-bottom, then right-to-left).
      *
-     * Promotion: candidates scoring at or above `promotionFloor` but below
+     * Promotion: text candidates scoring at or above `promotionFloor` but below
      * `scoreThreshold` are kept when the letter mask from `ctdMaskProvider` covers
      * `promotionCoverage` of their box (see [DetectorPostProcess.regionsFromRawOutput]).
      * The provider must return a page-size row-major mask for [bitmap] and is invoked
@@ -304,14 +304,16 @@ object DetectorPostProcess {
      * `boxes` arrive as xyxy in source-image pixels; we divide by the source dimensions
      * so the rest of the pipeline (which speaks 0..1) needs no special casing.
      *
-     * Promotion: a candidate scoring below [scoreThreshold] but at or above
-     * [promotionFloor] is still kept when letter-mask pixels cover at least
-     * [promotionCoverage] of its box. The mask comes from [ctdMaskProvider], which
-     * is invoked at most once and only when such a candidate exists; a missing or
-     * wrongly-sized mask fails closed (no promotion). Every promotion is reported
-     * to [onPromotion] with its measured coverage so the caller can log it.
-     * With the defaults ([promotionFloor] = [scoreThreshold]) behaviour is
-     * exactly the plain threshold cut.
+     * Promotion: a text candidate (`text_bubble`, `text_free`) scoring below
+     * [scoreThreshold] but at or above [promotionFloor] is still kept when
+     * letter-mask pixels cover at least [promotionCoverage] of its box. The mask
+     * comes from [ctdMaskProvider], which is invoked at most once and only when
+     * such a candidate exists; a missing or wrongly-sized mask fails closed (no
+     * promotion). A promoted candidate that duplicates a kept same-label region
+     * is dropped, since the text lists have no downstream dedup. Every surviving
+     * promotion is reported to [onPromotion] with its measured coverage so the
+     * caller can log it. With the defaults ([promotionFloor] = [scoreThreshold])
+     * behaviour is exactly the plain threshold cut.
      */
     fun regionsFromRawOutput(
         labels: LongArray,
@@ -331,10 +333,11 @@ object DetectorPostProcess {
         val w = srcWidth.toFloat()
         val h = srcHeight.toFloat()
 
-        val found = ArrayList<DetectedRegion>()
+        val kept = ArrayList<DetectedRegion>()
+        val promoted = ArrayList<Pair<DetectedRegion, Float>>()
         val limit = minOf(numQueries, labels.size, scores.size, boxes.size / 4)
-        // The mask is fetched lazily: most pages have no band candidate, and the
-        // segmentation behind the provider is the run's heaviest call after the
+        // The mask is fetched lazily: most pages have no promotable candidate, and
+        // the segmentation behind the provider is the run's heaviest call after the
         // detector itself. Fetched at most once, only when promotion is possible.
         var maskRequested = false
         var mask: BooleanArray? = null
@@ -359,9 +362,14 @@ object DetectorPostProcess {
                 box = listOf(x1, y1, x2, y2)
             )
             if (score >= scoreThreshold) {
-                found += region
+                kept += region
                 continue
             }
+            // Mask cover validates tight text boxes only: glyphs inside a bubble
+            // outline are not evidence for the outline itself.
+            if (region.label != OnnxBubbleDetector.LABEL_TEXT_BUBBLE &&
+                region.label != OnnxBubbleDetector.LABEL_TEXT_FREE
+            ) continue
             if (!maskRequested) {
                 maskRequested = true
                 mask = ctdMaskProvider?.invoke()?.takeIf { it.size == srcWidth * srcHeight }
@@ -370,10 +378,16 @@ object DetectorPostProcess {
             if (held == null) continue
             val coverage = maskCoverage(held, srcWidth, srcHeight, region.box)
             if (coverage < promotionCoverage) continue
-            found += region
-            onPromotion?.invoke(region, coverage)
+            promoted += region to coverage
         }
-        return sortReadingOrder(found)
+        // A promoted candidate duplicating a kept same-label region would be
+        // cropped and read twice, so it is dropped here; only the survivors are
+        // reported. Kept regions are never dropped by this step.
+        val survivors = promoted.filterNot { (region, _) ->
+            kept.any { k -> k.label == region.label && iou(k.box, region.box) >= DUPLICATE_IOU }
+        }
+        survivors.forEach { (region, coverage) -> onPromotion?.invoke(region, coverage) }
+        return sortReadingOrder(kept + survivors.map { it.first })
     }
 
     /**
@@ -482,13 +496,19 @@ object DetectorPostProcess {
     }
 
     /**
+     * Overlap at or above which two same-label regions count as one detection.
+     * Shared by duplicate suppression and promoted-candidate dedup.
+     */
+    const val DUPLICATE_IOU = 0.80f
+
+    /**
      * Suppress near-duplicate detections, keeping the highest-scoring of each cluster.
      * DETR-family models are set-prediction and do not require NMS, but INT8 quantization
      * can produce paired boxes for one region that would otherwise double-wipe a bubble.
      */
     fun suppressDuplicates(
         regions: List<DetectedRegion>,
-        iouThreshold: Float = 0.80f
+        iouThreshold: Float = DUPLICATE_IOU
     ): List<DetectedRegion> {
         val ordered = Collections.unmodifiableList(regions.sortedByDescending { it.score })
         val kept = ArrayList<DetectedRegion>()

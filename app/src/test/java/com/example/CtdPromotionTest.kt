@@ -20,12 +20,17 @@ class CtdPromotionTest {
         const val W = 100
         const val H = 100
         const val THRESHOLD = 0.50f
+        const val BUBBLE = 0L
         const val TEXT_BUBBLE = 1L
+        const val TEXT_FREE = 2L
 
         val LABELS = arrayOf("bubble", "text_bubble", "text_free")
 
         /** Quarter-aligned pixel box (25,25)-(50,50): exact in float, 625 px. */
         val BOX_PX = floatArrayOf(25f, 25f, 50f, 50f)
+
+        /** Disjoint quarter-aligned pixel box (60,60)-(80,80), 400 px. */
+        val BOX2_PX = floatArrayOf(60f, 60f, 80f, 80f)
     }
 
     private data class Raw(val labels: LongArray, val boxes: FloatArray, val scores: FloatArray)
@@ -41,17 +46,31 @@ class CtdPromotionTest {
     }
 
     /** Mask with the first [pixels] of the candidate rect set, nothing else. */
-    private fun maskWith(pixels: Int): BooleanArray {
+    private fun maskWith(
+        pixels: Int,
+        x1: Int = 25, y1: Int = 25, x2: Int = 50, y2: Int = 50
+    ): BooleanArray {
         val mask = BooleanArray(W * H)
         var set = 0
-        for (y in 25 until 50) {
-            for (x in 25 until 50) {
+        for (y in y1 until y2) {
+            for (x in x1 until x2) {
                 if (set >= pixels) return mask
                 mask[y * W + x] = true
                 set++
             }
         }
         return mask
+    }
+
+    private fun rawBoxed(vararg boxAndScore: Pair<FloatArray, Float>, label: Long = TEXT_BUBBLE): Raw {
+        val n = boxAndScore.size
+        val boxes = FloatArray(n * 4)
+        boxAndScore.forEachIndexed { i, (box, _) -> box.copyInto(boxes, i * 4) }
+        return Raw(
+            labels = LongArray(n) { label },
+            boxes = boxes,
+            scores = FloatArray(n) { boxAndScore[it].second }
+        )
     }
 
     private fun run(
@@ -140,5 +159,44 @@ class CtdPromotionTest {
         val out = run(rawOf(0.40f), null, promotions)
         assertTrue(out.isEmpty())
         assertTrue(promotions.isEmpty())
+    }
+
+    @Test
+    fun `bubble-label band candidate with full cover stays rejected`() {
+        val promotions = mutableListOf<Pair<DetectedRegion, Float>>()
+        val out = run(rawOf(0.40f, label = BUBBLE), { maskWith(625) }, promotions)
+        assertTrue(out.isEmpty())
+        assertTrue(promotions.isEmpty())
+    }
+
+    @Test
+    fun `text_free band candidate with cover is promoted`() {
+        val out = run(rawOf(0.40f, label = TEXT_FREE), { maskWith(625) })
+        assertEquals(1, out.size)
+        assertEquals("text_free", out[0].label)
+    }
+
+    @Test
+    fun `promoted candidate overlapping a kept same-label region is suppressed`() {
+        val promotions = mutableListOf<Pair<DetectedRegion, Float>>()
+        val out = run(rawOf(0.75f, 0.40f), { maskWith(625) }, promotions)
+        assertEquals(1, out.size)
+        assertEquals(0.75f, out[0].score, 0.0f)
+        assertTrue(promotions.isEmpty())
+    }
+
+    @Test
+    fun `promoted candidate clear of kept regions is kept alongside them`() {
+        val mask = maskWith(400, x1 = 60, y1 = 60, x2 = 80, y2 = 80)
+        val out = run(rawBoxed(BOX_PX to 0.75f, BOX2_PX to 0.40f), { mask })
+        assertEquals(2, out.size)
+    }
+
+    @Test
+    fun `mask provider is invoked at most once across band candidates`() {
+        var calls = 0
+        val out = run(rawOf(0.40f, 0.42f, 0.35f), { calls++; maskWith(625) })
+        assertEquals(3, out.size)
+        assertEquals(1, calls)
     }
 }

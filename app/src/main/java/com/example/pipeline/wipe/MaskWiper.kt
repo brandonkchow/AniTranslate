@@ -40,18 +40,26 @@ object MaskWiper {
      * Wipe [sourceBitmap] for [bubbles]. Returns null when the mask path
      * cannot run at all (model load or segmentation failure); a null
      * means "fail closed", never a partially wiped page.
+     *
+     * [reuseLetterMask] is the detection-time letter mask for this page, when
+     * detection computed one; it is resampled to the source size and the
+     * segmentation below is skipped, so the model runs at most once per page.
+     * A missing or malformed mask falls through to one fresh segmentation.
      */
     suspend fun wipeBubbles(
         context: Context,
         sourceBitmap: Bitmap,
         bubbles: List<Bubble>,
-        tierOverride: WipeTier? = null
+        tierOverride: WipeTier? = null,
+        reuseLetterMask: CtdLetterMask? = null
     ): Bitmap? = withContext(Dispatchers.Default) {
-        val ctdManager = CtdModelManager.getInstance(context)
-        if (!ctdManager.isDownloaded) ctdManager.ensureReady()
-        val ctd = CtdTextMask.getInstance(context) ?: return@withContext null
-        val seg = ctd.segment(sourceBitmap) ?: return@withContext null
         val w = sourceBitmap.width; val h = sourceBitmap.height
+        val seg = reuseLetterMask?.resizedTo(w, h) ?: run {
+            val ctdManager = CtdModelManager.getInstance(context)
+            if (!ctdManager.isDownloaded) ctdManager.ensureReady()
+            val ctd = CtdTextMask.getInstance(context) ?: return@withContext null
+            ctd.segment(sourceBitmap) ?: return@withContext null
+        }
         val active = bubbles.filter { it.visible && !it.isNonBalloon && !it.isRestored }
         if (active.isEmpty()) return@withContext sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
         val boxes = active.map { floatArrayOf(it.x1, it.y1, it.x2, it.y2) }

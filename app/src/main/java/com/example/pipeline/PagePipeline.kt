@@ -209,6 +209,10 @@ class PagePipeline(
 
         // 2. Stage 1: Detect (OnnxBubbleDetector) + OCR (BaberuOcrReader)
         var bubbles = currentPage.getBubbles()
+        // Letter mask computed during detection, threaded through to the wipe
+        // stage so the segmentation runs at most once per page. Stays null when
+        // detection is skipped or finds no candidate worth checking.
+        var detectionLetterMask: com.example.pipeline.wipe.CtdLetterMask? = null
         if (bubbles.isEmpty() || currentPage.lastStageAttempted == "DETECT") {
             currentPage = currentPage.copy(status = PageStatus.DETECTING, lastStageAttempted = "DETECT", activeSlotName = "On-device (Baberu OCR)")
             onStatusUpdate(currentPage)
@@ -246,9 +250,10 @@ class PagePipeline(
             val regions: List<DetectedRegion> = try {
                 if (bubbleDetector.loadModel()) {
                     // Sub-threshold promotion: a candidate in [0.30, 0.50) survives when
-                    // the wipe stage's letter mask covers its box. The provider runs at
-                    // most once per page, only when such a candidate exists, and any
-                    // mask failure fails closed to the plain 0.50 cut.
+                    // the letter mask covers its box. The provider runs at most once per
+                    // page, only when such a candidate exists, and any mask failure fails
+                    // closed to the plain 0.50 cut. The computed mask is kept for the wipe
+                    // stage, so the segmentation is never run a second time below.
                     bubbleDetector.detect(
                         workingBmp,
                         promotionFloor = DetectorPostProcess.PROMOTION_FLOOR,
@@ -256,6 +261,12 @@ class PagePipeline(
                             runCatching {
                                 com.example.pipeline.wipe.CtdTextMask.getInstance(context)
                                     ?.segment(workingBmp)
+                                    ?.also { mask ->
+                                        detectionLetterMask =
+                                            com.example.pipeline.wipe.CtdLetterMask(
+                                                mask, workingBmp.width, workingBmp.height
+                                            )
+                                    }
                             }.getOrNull()
                         },
                         onPromotion = { region, coverage ->
@@ -706,7 +717,9 @@ class PagePipeline(
         // Mask wipe (Step 1, prompt 20261118): learned CTD mask, tier from
         // settings. Null means the mask path cannot run; fail the page
         // closed with the named message, never a silent component fallback.
-        val wipedBmp = com.example.pipeline.wipe.MaskWiper.wipeBubbles(context, origBmp, bubbles) ?: run {
+        val wipedBmp = com.example.pipeline.wipe.MaskWiper.wipeBubbles(
+            context, origBmp, bubbles, reuseLetterMask = detectionLetterMask
+        ) ?: run {
             val msg = com.example.pipeline.wipe.CtdModelManager.UNAVAILABLE_MESSAGE
             currentPage = currentPage.copy(status = PageStatus.FAILED, errorMessage = msg)
             RunLogger.logPageEvent(context, currentPage.jobId, currentPage.pageIndex, "ERROR", "Wipe failed: $msg")

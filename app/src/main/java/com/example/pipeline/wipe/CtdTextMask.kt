@@ -108,3 +108,34 @@ class CtdTextMask private constructor(private val session: OrtSession) {
         try { session.close() } catch (_: Throwable) { }
     }
 }
+
+/**
+ * Letter mask computed once per page, with the dimensions it was computed at.
+ *
+ * Detection and wipe work at different resolutions (working copy vs full-size
+ * original), so the mask cannot be shared by size alone; this holder carries
+ * its own dimensions so the wipe stage can resample it instead of running the
+ * segmentation a second time.
+ */
+data class CtdLetterMask(val mask: BooleanArray, val width: Int, val height: Int) {
+
+    /**
+     * This mask resampled to [targetW]x[targetH] by nearest neighbour, or null
+     * when this holder or the target size is malformed. Same-size input returns
+     * an equal copy. Null means "recompute", never a wrong-size mask.
+     */
+    fun resizedTo(targetW: Int, targetH: Int): BooleanArray? {
+        if (width <= 0 || height <= 0 || targetW <= 0 || targetH <= 0) return null
+        if (mask.size != width * height) return null
+        if (targetW == width && targetH == height) return mask.copyOf()
+        val out = BooleanArray(targetW * targetH)
+        for (y in 0 until targetH) {
+            val sy = (y * height / targetH).coerceIn(0, height - 1)
+            for (x in 0 until targetW) {
+                val sx = (x * width / targetW).coerceIn(0, width - 1)
+                out[y * targetW + x] = mask[sy * width + sx]
+            }
+        }
+        return out
+    }
+}
