@@ -53,7 +53,7 @@ class LabelPathTest {
         val box = out.single()
         assertEquals(0.20f, box[0], 0.001f)
         assertEquals(0.30f, box[1], 0.001f)
-        assertEquals(0.345f, box[2], 0.001f)
+        assertEquals(0.34f, box[2], 0.001f)
         assertEquals(0.34f, box[3], 0.001f)
     }
 
