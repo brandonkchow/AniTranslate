@@ -180,6 +180,15 @@ object WipeGate {
      */
     const val MAX_UNCOVERED_INK_PIXELS = 10
 
+    /**
+     * Fraction of the unit box an edge-touching dark component must
+     * span on either axis to count as wall rather than letters. The
+     * fixture walls run 89-100% of the box on an axis while the
+     * fixture clipped glyphs reach at most 30%, so 0.5 splits the two
+     * with margin on both sides.
+     */
+    const val WALL_SPAN_FRACTION = 0.5f
+
     /** Page-pixel rect, [x1,y1] inclusive, [x2,y2] exclusive. */
     data class WipeRect(val x1: Int, val y1: Int, val x2: Int, val y2: Int)
 
@@ -209,12 +218,14 @@ object WipeGate {
 
     /**
      * Interior ink of one unit: dark pixels inside its box whose dark
-     * component (4-connected, within the box) never touches the box
-     * edge. Edge-touching dark is the balloon outline or art fused to
-     * it — the same rule [coverageFlags] applies — so a box that
-     * grazes its wall does not count the wall as letters. This is the
-     * single ink definition behind cover, the outside-enclosure
-     * count, and the widened ink box below.
+     * component (4-connected, within the box) is not wall-shaped. An
+     * edge-touching component is wall only when it spans at least
+     * [WALL_SPAN_FRACTION] of the box on either axis, so a box that
+     * grazes its wall still does not count the wall as letters —
+     * while a compact edge-clipped glyph counts whole, its
+     * edge-touching pixels included. This is the single ink
+     * definition behind cover, the outside-enclosure count, and the
+     * widened ink box below.
      */
     private fun interiorInkMask(original: IntArray, w: Int, h: Int, b: Bubble): BooleanArray {
         val out = BooleanArray(w * h)
@@ -235,17 +246,24 @@ object WipeGate {
             var head = 0; var tail = 0; var mCount = 0
             queue[tail++] = start
             var touchesEdge = false
+            var minX = sx; var maxX = sx; var minY = sy; var maxY = sy
             while (head < tail) {
                 val cur = queue[head++]
                 members[mCount++] = cur
                 val cx = cur % bw; val cy = cur / bw
+                if (cx < minX) minX = cx; if (cx > maxX) maxX = cx
+                if (cy < minY) minY = cy; if (cy > maxY) maxY = cy
                 if (cx == 0 || cy == 0 || cx == bw - 1 || cy == bh - 1) touchesEdge = true
                 if (cx + 1 < bw) { val n = cur + 1; if (!seen[n]) { seen[n] = true; if (darkAt(n % bw, n / bw)) queue[tail++] = n } }
                 if (cx > 0) { val n = cur - 1; if (!seen[n]) { seen[n] = true; if (darkAt(n % bw, n / bw)) queue[tail++] = n } }
                 if (cy + 1 < bh) { val n = cur + bw; if (!seen[n]) { seen[n] = true; if (darkAt(n % bw, n / bw)) queue[tail++] = n } }
                 if (cy > 0) { val n = cur - bw; if (!seen[n]) { seen[n] = true; if (darkAt(n % bw, n / bw)) queue[tail++] = n } }
             }
-            if (!touchesEdge) {
+            val cw = maxX - minX + 1; val ch = maxY - minY + 1
+            val wallShaped = touchesEdge &&
+                (cw.toFloat() / bw >= WALL_SPAN_FRACTION ||
+                    ch.toFloat() / bh >= WALL_SPAN_FRACTION)
+            if (!wallShaped) {
                 for (m in 0 until mCount) {
                     out[(y1 + members[m] / bw) * w + (x1 + members[m] % bw)] = true
                 }
