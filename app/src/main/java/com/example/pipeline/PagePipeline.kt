@@ -729,25 +729,18 @@ class PagePipeline(
             return@withContext currentPage
         }
         val wipedBmp = wipeResult.bitmap
-        val unrenderableIds = wipeResult.decisions
-            .filterIsInstance<com.example.pipeline.wipe.WipeGate.UnitWipe.Unrenderable>()
-            .mapTo(HashSet()) { it.unitId }
+        val unrenderableIds = com.example.pipeline.wipe.WipeGate.unrenderableIds(wipeResult.decisions)
         for (d in wipeResult.decisions) {
             if (d !is com.example.pipeline.wipe.WipeGate.UnitWipe.Unrenderable) continue
             RunLogger.logPageEvent(
                 context, currentPage.jobId, currentPage.pageIndex, "WIPE_UNRENDERABLE",
-                "Bubble #${d.unitId} left unpainted: its wipe covers " +
-                    String.format(java.util.Locale.US, "%.1f", d.coverage * 100) +
-                    "% of its ink and cannot widen inside its own enclosure " +
-                    "(${d.reason}); original art kept"
+                com.example.pipeline.wipe.WipeGate.unrenderableLogLine(d)
             )
         }
         // Left-untouched units keep their original art: excluded from paint
         // everywhere below, and the typesetter holds their boxes as
         // obstacles so no neighbour paints over the preserved text.
-        var typesetBubbles = bubbles.map { b ->
-            if (b.id in unrenderableIds) b.copy(unitState = com.example.data.models.UnitState.RESTORED) else b
-        }
+        var typesetBubbles = com.example.pipeline.wipe.WipeGate.applyUnrenderableRestored(bubbles, wipeResult.decisions)
         val wipedFile = File(context.cacheDir, "wiped_${currentPage.id}.png")
         ImageScaler.saveBitmapPng(wipedBmp, wipedFile)
         currentPage = currentPage.copy(wipedImagePath = wipedFile.absolutePath)
@@ -809,9 +802,7 @@ class PagePipeline(
                             "Bubble #${b.id} reworded round $round: ${b.translated.length} -> ${accepted.length} chars (target $target)"
                         )
                         bubbles = bubbles.map { if (it.id == b.id) it.copy(translated = accepted) else it }
-                        typesetBubbles = bubbles.map { t ->
-                            if (t.id in unrenderableIds) t.copy(unitState = com.example.data.models.UnitState.RESTORED) else t
-                        }
+                        typesetBubbles = com.example.pipeline.wipe.WipeGate.applyUnrenderableRestored(bubbles, wipeResult.decisions)
                         acceptedIds.add(b.id)
                         changed = true
                     } else {
@@ -834,9 +825,7 @@ class PagePipeline(
                     bubbles = bubbles.map { b ->
                         if (b.id in worse) b.copy(translated = standing[b.id] ?: b.translated) else b
                     }
-                    typesetBubbles = bubbles.map { t ->
-                        if (t.id in unrenderableIds) t.copy(unitState = com.example.data.models.UnitState.RESTORED) else t
-                    }
+                    typesetBubbles = com.example.pipeline.wipe.WipeGate.applyUnrenderableRestored(bubbles, wipeResult.decisions)
                     RunLogger.logPageEvent(
                         context, currentPage.jobId, currentPage.pageIndex, "SPACE_RETRY",
                         "Round $round: reverted ${worse.size} rewording(s) that typeset worse: $worse"

@@ -2,6 +2,7 @@ package com.example.pipeline.wipe
 
 import com.example.data.models.Bubble
 import com.example.data.models.TextClass
+import com.example.data.models.UnitState
 
 /**
  * Per-unit gates for the mask wipe (prompt 20261118, Parts 1-2).
@@ -169,6 +170,16 @@ object WipeGate {
      */
     const val FULL_INK_COVERAGE = 0.98f
 
+    /**
+     * Absolute uncovered-ink ceiling for an as-masked wipe. The cover
+     * fraction alone lets 2% of a large ink block (100+ dark pixels)
+     * through as residue, so [UnitWipe.AsMasked] requires both
+     * [FULL_INK_COVERAGE] and at most this many uncovered
+     * interior-ink pixels. Set at the [MIN_GLYPH_PIXELS] floor:
+     * anything larger is a glyph-scale miss, not speckle.
+     */
+    const val MAX_UNCOVERED_INK_PIXELS = 10
+
     /** Page-pixel rect, [x1,y1] inclusive, [x2,y2] exclusive. */
     data class WipeRect(val x1: Int, val y1: Int, val x2: Int, val y2: Int)
 
@@ -197,39 +208,101 @@ object WipeGate {
     }
 
     /**
-     * Fraction of the unit's ink (dark pixels inside its box) covered by
-     * [erase]. 1 when the box holds no ink or is empty: nothing to wipe.
+     * Interior ink of one unit: dark pixels inside its box whose dark
+     * component (4-connected, within the box) never touches the box
+     * edge. Edge-touching dark is the balloon outline or art fused to
+     * it — the same rule [coverageFlags] applies — so a box that
+     * grazes its wall does not count the wall as letters. This is the
+     * single ink definition behind cover, the outside-enclosure
+     * count, and the widened ink box below.
+     */
+    private fun interiorInkMask(original: IntArray, w: Int, h: Int, b: Bubble): BooleanArray {
+        val out = BooleanArray(w * h)
+        if (original.size != w * h || w <= 0 || h <= 0) return out
+        val (x1, y1, x2, y2) = boxPx(b, w, h)
+        if (x2 <= x1 || y2 <= y1) return out
+        val bw = x2 - x1; val bh = y2 - y1
+        val seen = BooleanArray(bw * bh)
+        val queue = IntArray(bw * bh)
+        val members = IntArray(bw * bh)
+        fun darkAt(lx: Int, ly: Int): Boolean =
+            BubbleInterior.luminance(original[(y1 + ly) * w + (x1 + lx)]) <= DARK_LUMINANCE
+        for (sy in 0 until bh) for (sx in 0 until bw) {
+            val start = sy * bw + sx
+            if (seen[start]) continue
+            seen[start] = true
+            if (!darkAt(sx, sy)) continue
+            var head = 0; var tail = 0; var mCount = 0
+            queue[tail++] = start
+            var touchesEdge = false
+            while (head < tail) {
+                val cur = queue[head++]
+                members[mCount++] = cur
+                val cx = cur % bw; val cy = cur / bw
+                if (cx == 0 || cy == 0 || cx == bw - 1 || cy == bh - 1) touchesEdge = true
+                if (cx + 1 < bw) { val n = cur + 1; if (!seen[n]) { seen[n] = true; if (darkAt(n % bw, n / bw)) queue[tail++] = n } }
+                if (cx > 0) { val n = cur - 1; if (!seen[n]) { seen[n] = true; if (darkAt(n % bw, n / bw)) queue[tail++] = n } }
+                if (cy + 1 < bh) { val n = cur + bw; if (!seen[n]) { seen[n] = true; if (darkAt(n % bw, n / bw)) queue[tail++] = n } }
+                if (cy > 0) { val n = cur - bw; if (!seen[n]) { seen[n] = true; if (darkAt(n % bw, n / bw)) queue[tail++] = n } }
+            }
+            if (!touchesEdge) {
+                for (m in 0 until mCount) {
+                    out[(y1 + members[m] / bw) * w + (x1 + members[m] % bw)] = true
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Fraction of the unit's interior ink covered by [erase]. 1 when
+     * the box holds no interior ink or is empty: nothing to wipe.
      */
     fun inkCoverage(
         original: IntArray, erase: BooleanArray, w: Int, h: Int, b: Bubble
     ): Float {
         if (original.size != w * h || erase.size != w * h || w <= 0 || h <= 0) return 1f
-        val (x1, y1, x2, y2) = boxPx(b, w, h)
-        if (x2 <= x1 || y2 <= y1) return 1f
-        var ink = 0; var covered = 0
-        for (y in y1 until y2) for (x in x1 until x2) {
-            val p = y * w + x
-            if (BubbleInterior.luminance(original[p]) <= DARK_LUMINANCE) {
-                ink++
-                if (erase[p]) covered++
-            }
+        val ink = interiorInkMask(original, w, h, b)
+        var total = 0; var covered = 0
+        for (p in ink.indices) {
+            if (!ink[p]) continue
+            total++
+            if (erase[p]) covered++
         }
-        if (ink == 0) return 1f
-        return covered.toFloat() / ink
+        if (total == 0) return 1f
+        return covered.toFloat() / total
+    }
+
+    /**
+     * Interior-ink pixels of [b] the erase mask leaves uncovered. The
+     * absolute half of the as-masked gate: see
+     * [MAX_UNCOVERED_INK_PIXELS].
+     */
+    fun uncoveredInteriorInk(
+        original: IntArray, erase: BooleanArray, w: Int, h: Int, b: Bubble
+    ): Int {
+        if (erase.size != w * h) return 0
+        val ink = interiorInkMask(original, w, h, b)
+        var uncovered = 0
+        for (p in ink.indices) if (ink[p] && !erase[p]) uncovered++
+        return uncovered
     }
 
     /**
      * Decide one unit's wipe from its measured cover. Full cover wipes as
-     * masked; partial cover widens to the unit's full ink inside its own
-     * enclosure, or reports the unit unrenderable when any of its ink sits
-     * outside the enclosure it adopted (or it adopted none), since widening
-     * there would paint past the balloon boundary.
+     * masked; partial cover widens to the unit's full interior ink
+     * inside its own enclosure, or reports the unit unrenderable when
+     * any of its interior ink sits outside the enclosure it adopted
+     * (or it adopted none), since widening there would paint past the
+     * balloon boundary.
      */
     fun decideUnitWipe(
         original: IntArray, erase: BooleanArray, w: Int, h: Int, b: Bubble,
         map: EnclosureMap?, coverage: Float = inkCoverage(original, erase, w, h, b)
     ): UnitWipe {
-        if (coverage >= FULL_INK_COVERAGE) return UnitWipe.AsMasked(b.id, coverage)
+        if (coverage >= FULL_INK_COVERAGE &&
+            uncoveredInteriorInk(original, erase, w, h, b) <= MAX_UNCOVERED_INK_PIXELS
+        ) return UnitWipe.AsMasked(b.id, coverage)
         if (map == null) {
             return UnitWipe.Unrenderable(b.id, coverage, "no measured enclosure to widen inside")
         }
@@ -239,11 +312,12 @@ object WipeGate {
             return UnitWipe.Unrenderable(b.id, coverage, "enclosure map does not match the page size")
         }
         val (x1, y1, x2, y2) = boxPx(b, w, h)
+        val ink = interiorInkMask(original, w, h, b)
         var minX = w; var minY = h; var maxX = -1; var maxY = -1
         var outside = 0
         for (y in y1 until y2) for (x in x1 until x2) {
             val p = y * w + x
-            if (BubbleInterior.luminance(original[p]) > DARK_LUMINANCE) continue
+            if (!ink[p]) continue
             if (x < minX) minX = x; if (x > maxX) maxX = x
             if (y < minY) minY = y; if (y > maxY) maxY = y
             if (map.enclosureIds[p] != enclosure.id) outside++
@@ -264,4 +338,35 @@ object WipeGate {
         )
         return UnitWipe.Widened(b.id, coverage, rect, enclosure.id)
     }
+
+    /**
+     * Ids of the units the wipe left untouched. Both render paths —
+     * the pipeline and the editor re-render — read the same decisions
+     * through this helper, so a flagged unit is kept on every path.
+     */
+    fun unrenderableIds(decisions: List<UnitWipe>): Set<Int> =
+        decisions.filterIsInstance<UnitWipe.Unrenderable>().mapTo(HashSet()) { it.unitId }
+
+    /**
+     * Units the wipe left untouched, marked RESTORED so paint skips
+     * them everywhere and the typesetter holds their boxes as
+     * obstacles. The marking is transient paint state, not stored.
+     */
+    fun applyUnrenderableRestored(bubbles: List<Bubble>, decisions: List<UnitWipe>): List<Bubble> {
+        val ids = unrenderableIds(decisions)
+        if (ids.isEmpty()) return bubbles
+        return bubbles.map { b ->
+            if (b.id in ids) b.copy(unitState = UnitState.RESTORED) else b
+        }
+    }
+
+    /**
+     * Run-log line naming one left-untouched unit: every drop names
+     * itself the same way on every render path.
+     */
+    fun unrenderableLogLine(d: UnitWipe.Unrenderable): String =
+        "Bubble #${d.unitId} left unpainted: its wipe covers " +
+            String.format(java.util.Locale.US, "%.1f", d.coverage * 100) +
+            "% of its ink and cannot widen inside its own enclosure " +
+            "(${d.reason}); original art kept"
 }

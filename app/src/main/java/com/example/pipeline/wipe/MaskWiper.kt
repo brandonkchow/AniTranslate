@@ -99,7 +99,13 @@ object MaskWiper {
         // pixels, so it shares the erase grid exactly. Built lazily: full
         // cover needs no widening and no map.
         val coverages = active.associateWith { WipeGate.inkCoverage(srcPx, erase, w, h, it) }
-        val map = if (coverages.values.any { it < WipeGate.FULL_INK_COVERAGE }) {
+        // A unit that clears the fraction but leaves over-cap residue
+        // still takes the widen-or-flag path, so the map is built for
+        // it too — otherwise it would flag for want of a map.
+        val map = if (coverages.any { (unit, cover) ->
+                cover < WipeGate.FULL_INK_COVERAGE ||
+                    WipeGate.uncoveredInteriorInk(srcPx, erase, w, h, unit) > WipeGate.MAX_UNCOVERED_INK_PIXELS
+            }) {
             runCatching {
                 EnclosureMap.build(FloatArray(srcPx.size) { BubbleInterior.luminance(srcPx[it]) }, w, h)
             }.getOrNull()

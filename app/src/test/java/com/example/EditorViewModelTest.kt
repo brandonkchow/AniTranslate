@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.data.models.Bubble
+import com.example.pipeline.wipe.WipeGate
 import com.example.ui.editor.EditorUiState
 import com.example.ui.editor.ViewMode
 import com.example.ui.editor.flaggedBubbleCount
@@ -103,6 +104,46 @@ class EditorViewModelTest {
     @Test
     fun coverageFlagCountUnsetUntilFirstRender() {
         assertNull(EditorUiState().coverageFlagCount)
+    }
+
+    @Test
+    fun unrenderableDecisionsMarkUnitsRestoredForPaint() {
+        // Nearest exercisable seam of the editor re-render path: the
+        // shared helper both render paths use. A flagged unit is
+        // marked RESTORED so paint skips it; the rest pass through.
+        val a = Bubble(id = 1, text = "a", box = listOf(0.1f, 0.1f, 0.3f, 0.3f))
+        val b = Bubble(id = 2, text = "b", box = listOf(0.4f, 0.4f, 0.6f, 0.6f))
+        val decisions = listOf(
+            WipeGate.UnitWipe.AsMasked(1, 1f),
+            WipeGate.UnitWipe.Unrenderable(2, 0.55f, "1 ink pixel(s) outside the balloon boundary")
+        )
+        assertEquals(setOf(2), WipeGate.unrenderableIds(decisions))
+        val marked = WipeGate.applyUnrenderableRestored(listOf(a, b), decisions)
+        assertFalse(marked[0].isRestored)
+        assertTrue(marked[1].isRestored)
+        // The input list is never mutated: the marking is transient.
+        assertFalse(a.isRestored)
+        assertFalse(b.isRestored)
+    }
+
+    @Test
+    fun unrenderableLogLineNamesUnitCoverAndReason() {
+        val line = WipeGate.unrenderableLogLine(
+            WipeGate.UnitWipe.Unrenderable(2, 0.555f, "1 ink pixel(s) outside the balloon boundary")
+        )
+        assertEquals(
+            "Bubble #2 left unpainted: its wipe covers 55.5% of its ink and cannot widen " +
+                "inside its own enclosure (1 ink pixel(s) outside the balloon boundary); original art kept",
+            line
+        )
+    }
+
+    @Test
+    fun noUnrenderableLeavesBubblesUnmarked() {
+        val a = Bubble(id = 1, text = "a", box = listOf(0.1f, 0.1f, 0.3f, 0.3f))
+        val decisions = listOf(WipeGate.UnitWipe.AsMasked(1, 1f))
+        assertTrue(WipeGate.unrenderableIds(decisions).isEmpty())
+        assertEquals(listOf(a), WipeGate.applyUnrenderableRestored(listOf(a), decisions))
     }
 
     companion object {

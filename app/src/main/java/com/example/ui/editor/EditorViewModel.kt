@@ -194,11 +194,23 @@ class EditorViewModel(
 
                 // Wipe: mask wipe only; null fails closed with the named
                 // message and aborts the re-render, keeping prior state.
-                val wipedBmp = com.example.pipeline.wipe.MaskWiper.wipeBubbles(context, origBmp, bubbles) ?: run {
+                // Units the wipe flags unrenderable are marked the same
+                // way the pipeline marks them, named in the run log, and
+                // never painted, so the kept art survives re-renders.
+                val wipeResult = com.example.pipeline.wipe.MaskWiper.wipeBubblesWithDecisions(context, origBmp, bubbles) ?: run {
                     _uiState.update { it.copy(isRendering = false) }
                     _eventFlow.emit(EditorEvent.ShowMessage(com.example.pipeline.wipe.CtdModelManager.UNAVAILABLE_MESSAGE))
                     return@withContext
                 }
+                val wipedBmp = wipeResult.bitmap
+                for (d in wipeResult.decisions) {
+                    if (d !is com.example.pipeline.wipe.WipeGate.UnitWipe.Unrenderable) continue
+                    com.example.utils.RunLogger.logPageEvent(
+                        context, page.jobId, page.pageIndex, "WIPE_UNRENDERABLE",
+                        com.example.pipeline.wipe.WipeGate.unrenderableLogLine(d)
+                    )
+                }
+                val typesetBubbles = com.example.pipeline.wipe.WipeGate.applyUnrenderableRestored(bubbles, wipeResult.decisions)
 
                 // Coverage: flag bubbles that may still hold Japanese.
                 val w = origBmp.width; val h = origBmp.height
@@ -209,8 +221,8 @@ class EditorViewModel(
                 val wipedFile = File(context.cacheDir, "wiped_${page.id}.png")
                 ImageScaler.saveBitmapPng(wipedBmp, wipedFile)
 
-                // Typeset
-                val finalBmp = Typesetter.typesetBubbles(context, wipedBmp, bubbles).bitmap
+                // Typeset the marked list: flagged units stay unpainted.
+                val finalBmp = Typesetter.typesetBubbles(context, wipedBmp, typesetBubbles).bitmap
                 val finalFile = File(context.cacheDir, "final_${page.id}.png")
                 ImageScaler.saveBitmapPng(finalBmp, finalFile)
 
