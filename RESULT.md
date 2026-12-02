@@ -82,3 +82,32 @@ SEAM:
 - flaggedUnitKeepsPixelsBitIdentical kills the unrenderable erase-clearing loop
 BLOCKERS: none
 CORTEX-DISPOSITION: SKIP: PM records round lesson after merge
+
+---
+
+## Wall-shape gate round
+
+Follow-up: a tight detector box can clip a letter, fusing a compact
+glyph to the box edge. The old edge rule read every edge-touching
+dark component as wall, so such a unit wiped as masked over the
+letter. The gate keeps the single ink definition but splits
+edge-touching components by shape (see GATE below).
+
+## Checkpoints
+
+- [x] Failing tests committed by PM: WipeCoverageTest 11 tests,
+  2 behavioural failures (clippedGlyphAtBoxEdgeCountsAsInkAndWidens,
+  clippedGlyphCountsTowardResidueCap)
+- [x] Implementation committed (`36a6a25`, ink definition only).
+- [x] Touched suites green in one run (proof below).
+
+---
+
+DONE
+COMMIT: ce1cbeb (tests), 36a6a25 (fix)
+PROOF:
+- green-after, `GRADLE_USER_HOME=.gradle-home JAVA_TOOL_OPTIONS="-Duser.home=.test-home" ./gradlew :app:testDebugUnitTest --tests "com.example.WipeCoverageTest" --tests "com.example.WipeSeamTest" --offline --rerun-tasks` → WipeCoverageTest tests=11 failures=0 errors=0 skipped=0; WipeSeamTest tests=3 failures=0 errors=0 skipped=0; TOTAL tests=14 failures=0 errors=0 skipped=0; BUILD SUCCESSFUL (Gradle/Maven homes staged writable inside the workdir, untracked, because the sandbox home is read-only; first attempt failed only on Robolectric's lock file before any seam test ran)
+- `git diff --check ce1cbeb` → clean; marker grep over the same range → 0 matches
+GATE: interior ink = dark components that are not wall-shaped; an edge-touching component is wall only when it spans >= WALL_SPAN_FRACTION (0.5) of the unit box on either axis, so compact clipped glyphs count whole and wall segments stay excluded
+BLOCKERS: none
+CORTEX-DISPOSITION: SKIP: PM records round lesson after merge
