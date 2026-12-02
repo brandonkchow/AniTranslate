@@ -22,6 +22,34 @@ object Typesetter {
     internal var onLayoutDecided: ((bubbleId: Int, bubbleType: String, decidedText: String, lines: List<String>, hyphenated: Boolean, fontSizePx: Float, phase: String, lineCount: Int, occupancy: Double) -> Unit)? = null
 
     /**
+     * Boundary gate, occupancy floor: the placed text block (widest
+     * drawn line x layout height) must cover at least this fraction of
+     * the grown interior. Units below it whose size already hit the
+     * search ceiling are grown whole-word until they reach it; units
+     * the box itself constrains (short of the ceiling) are left alone,
+     * so accepted small lines keep their decided size.
+     */
+    internal const val MIN_OCCUPANCY = 0.20
+
+    /**
+     * Placed text block in page pixels: the ink rect (widest drawn
+     * line x layout height), centred exactly the way the draw pass
+     * centres it. The boundary gate compares these rects: every
+     * painted unit's rect stays inside its own box, and no two
+     * painted units' rects intersect.
+     */
+    data class PlacedRect(val left: Float, val top: Float, val right: Float, val bottom: Float) {
+        /** Strict positive-area overlap; edge-touching blocks do not intersect. */
+        fun intersects(other: PlacedRect): Boolean =
+            left < other.right && right > other.left && top < other.bottom && bottom > other.top
+
+        fun inside(boxLeft: Float, boxTop: Float, boxRight: Float, boxBottom: Float): Boolean =
+            left >= boxLeft && top >= boxTop && right <= boxRight && bottom <= boxBottom
+
+        val area: Float get() = (right - left).coerceAtLeast(0f) * (bottom - top).coerceAtLeast(0f)
+    }
+
+    /**
      * The layout outcome of one [typesetBubbles] call, per bubble id,
      * returned with the bitmap (never stored on this singleton: pages
      * typeset concurrently, and a shared outcome map would leak one
@@ -30,6 +58,11 @@ object Typesetter {
      * (SpaceAwareRetry) reads it: distress is a measured typeset
      * result — below preferred size, floor phases, hyphenation, font
      * at the readable minimum, clipping — not a character-count guess.
+     *
+     * A reported unit ([reported]) could not be placed inside its own
+     * enclosure at a readable size, or could not clear a neighbour
+     * even at the readable floor: it paints nothing ([rect] is null)
+     * and the run log names it instead of paint overflowing.
      */
     data class LayoutOutcome(
         val bubbleId: Int,
@@ -38,7 +71,9 @@ object Typesetter {
         val fontSizePx: Float,
         val preferredSizePx: Float,
         val minReadablePx: Float,
-        val clipped: Boolean
+        val clipped: Boolean,
+        val reported: Boolean = false,
+        val rect: PlacedRect? = null
     )
 
     data class TypesetResult(
@@ -90,7 +125,10 @@ object Typesetter {
         val baseSizePx: Float,
         val preferredSizePx: Float,
         val minReadablePx: Float,
-        var choice: LayoutChoice? = null
+        var choice: LayoutChoice? = null,
+        var maxSizePx: Float = 0f,
+        var reported: Boolean = false,
+        var reportReason: String = ""
     )
 
     suspend fun typesetBubbles(
@@ -197,13 +235,14 @@ object Typesetter {
         val calmSpeechSizes = mutableListOf<Float>()
         for (p in prepared) {
             if (p.isShout) continue
+            p.maxSizePx = p.baseSizePx * 1.30f
             val choice = calculateBestLayout(
                 text = p.text,
                 availableWidth = p.availableWidth,
                 availableHeight = p.availableHeight,
                 grownWidth = p.grownWidth,
                 grownHeight = p.grownHeight,
-                maxSizePx = p.baseSizePx * 1.30f,
+                maxSizePx = p.maxSizePx,
                 minSizePx = p.minReadablePx,
                 typeface = typeface,
                 maxLines = p.maxLines,
@@ -221,6 +260,7 @@ object Typesetter {
             if (!p.isShout) continue
             val shoutFloorPx = max(p.minReadablePx, pageMedianSpeechPx)
             val shoutMaxPx = max(p.baseSizePx * 1.30f, pageMedianSpeechPx * 1.25f)
+            p.maxSizePx = shoutMaxPx
             p.choice = calculateBestLayout(
                 text = p.text,
                 availableWidth = p.availableWidth,
@@ -237,6 +277,86 @@ object Typesetter {
             )
         }
 
+        // Pass 3: boundary gate. Units are decided independently above;
+        // here each unit is gated in page order. A unit whose text block
+        // cannot sit inside its own grown interior at a readable size is
+        // reported instead of painted outside. A cap-limited whole-word
+        // unit below the occupancy floor grows until it occupies its
+        // bubble. A unit whose placed block would overlap an already
+        // placed neighbour shrinks until it clears, else it is reported.
+        // Reported units keep their decided lines for the layout callback
+        // and the retry loop, but paint nothing.
+        val acceptedRects = mutableListOf<PlacedRect>()
+        for (p in prepared) {
+            val choice = p.choice ?: continue
+            if (!fitsAtReadableFloor(choice, p.minReadablePx, p.grownWidth, p.grownHeight)) {
+                p.reported = true
+                p.reportReason = "does not fit its enclosure at a readable size"
+                continue
+            }
+            val boosted = boostForOccupancy(
+                text = p.text,
+                availableWidth = p.availableWidth,
+                availableHeight = p.availableHeight,
+                grownWidth = p.grownWidth,
+                grownHeight = p.grownHeight,
+                choice = choice,
+                maxSizePx = p.maxSizePx,
+                typeface = typeface,
+                maxLines = p.maxLines,
+                isShout = p.isShout,
+                stackWords = p.isShout && p.aspectRatio < 0.7f
+            )
+            p.choice = boosted
+            val rect = placedRect(p.leftPx, p.topPx, p.boxWidth, p.boxHeight, boosted)
+            if (acceptedRects.any { it.intersects(rect) }) {
+                val shrunk = shrinkToClear(
+                    text = p.text,
+                    availableWidth = p.availableWidth,
+                    availableHeight = p.availableHeight,
+                    grownWidth = p.grownWidth,
+                    grownHeight = p.grownHeight,
+                    currentSizePx = boosted.paint.textSize,
+                    minReadablePx = p.minReadablePx,
+                    typeface = typeface,
+                    maxLines = p.maxLines,
+                    isShout = p.isShout,
+                    narrowBubble = p.isShout && p.aspectRatio < 0.7f,
+                    boxLeft = p.leftPx,
+                    boxTop = p.topPx,
+                    boxWidth = p.boxWidth,
+                    boxHeight = p.boxHeight,
+                    accepted = acceptedRects
+                )
+                if (shrunk == null) {
+                    // The outcome carries the floor attempt, not the
+                    // colliding size, so the retry loop reads distress
+                    // (below preferred size) and can reword shorter.
+                    p.choice = calculateBestLayout(
+                        text = p.text,
+                        availableWidth = p.availableWidth,
+                        availableHeight = p.availableHeight,
+                        grownWidth = p.grownWidth,
+                        grownHeight = p.grownHeight,
+                        maxSizePx = p.minReadablePx,
+                        minSizePx = p.minReadablePx,
+                        typeface = typeface,
+                        maxLines = p.maxLines,
+                        isShout = p.isShout,
+                        narrowBubble = p.isShout && p.aspectRatio < 0.7f,
+                        fallbackMinSizePx = p.minReadablePx
+                    )
+                    p.reported = true
+                    p.reportReason = "still overlaps a neighbour unit at the readable floor"
+                    continue
+                }
+                p.choice = shrunk
+                acceptedRects += placedRect(p.leftPx, p.topPx, p.boxWidth, p.boxHeight, shrunk)
+            } else {
+                acceptedRects += rect
+            }
+        }
+
         for (p in prepared) {
             val bubble = p.bubble
             val choice = p.choice ?: continue
@@ -248,6 +368,24 @@ object Typesetter {
                 choice.paint.textSize, choice.phase, choice.lines.size,
                 occupancyOf(choice, p.grownWidth, p.grownHeight)
             )
+            if (p.reported) {
+                outcomes[bubble.id] = LayoutOutcome(
+                    bubbleId = bubble.id,
+                    phase = choice.phase,
+                    hyphenated = choice.hyphenated,
+                    fontSizePx = choice.paint.textSize,
+                    preferredSizePx = p.preferredSizePx,
+                    minReadablePx = p.minReadablePx,
+                    clipped = false,
+                    reported = true,
+                    rect = null
+                )
+                android.util.Log.w(
+                    "Typesetter",
+                    "bubble #${bubble.id} type=${bubble.type} reported: ${p.reportReason} — left unpainted"
+                )
+                continue
+            }
             outcomes[bubble.id] = LayoutOutcome(
                 bubbleId = bubble.id,
                 phase = choice.phase,
@@ -255,7 +393,9 @@ object Typesetter {
                 fontSizePx = choice.paint.textSize,
                 preferredSizePx = p.preferredSizePx,
                 minReadablePx = p.minReadablePx,
-                clipped = optimalLayout.height > p.grownHeight || optimalLayout.width > p.grownWidth
+                clipped = optimalLayout.height > p.grownHeight || optimalLayout.width > p.grownWidth,
+                reported = false,
+                rect = placedRect(p.leftPx, p.topPx, p.boxWidth, p.boxHeight, choice)
             )
 
             // Dual-Pass Rendering:
@@ -331,6 +471,149 @@ object Typesetter {
         return (widest.toDouble() * choice.layout.height.toDouble()) / (grownWidth.toDouble() * grownHeight.toDouble())
     }
 
+    /** Ink block size: widest drawn line x layout height (mirrors [occupancyOf]). */
+    internal fun textBlockSize(choice: LayoutChoice): Pair<Float, Float> {
+        val widest = (0 until choice.layout.lineCount).maxOfOrNull { choice.layout.getLineWidth(it) } ?: 0f
+        return widest to choice.layout.height.toFloat()
+    }
+
+    /**
+     * The block [choice] will paint, in page pixels: the ink block
+     * centred in the box exactly the way the draw pass centres it
+     * (the drawn layout is centre-aligned, so the widest line sits
+     * centred in the box).
+     */
+    internal fun placedRect(
+        boxLeft: Float,
+        boxTop: Float,
+        boxWidth: Float,
+        boxHeight: Float,
+        choice: LayoutChoice
+    ): PlacedRect {
+        val (blockWidth, blockHeight) = textBlockSize(choice)
+        val inkLeft = boxLeft + (boxWidth - blockWidth) / 2f
+        val inkTop = boxTop + (boxHeight - blockHeight) / 2f
+        return PlacedRect(inkLeft, inkTop, inkLeft + blockWidth, inkTop + blockHeight)
+    }
+
+    /**
+     * A layout may only paint when it sits at or above the readable
+     * floor and its text block fits the grown interior. Anything else
+     * is a fit-or-report outcome, never an out-of-box layout.
+     */
+    private fun fitsAtReadableFloor(
+        choice: LayoutChoice,
+        minReadablePx: Float,
+        grownWidth: Int,
+        grownHeight: Float
+    ): Boolean {
+        if (choice.paint.textSize < minReadablePx - 0.01f) return false
+        val (blockWidth, blockHeight) = textBlockSize(choice)
+        return blockWidth <= grownWidth + 0.5f && blockHeight <= grownHeight + 0.5f
+    }
+
+    /**
+     * Occupancy floor: grows a cap-limited whole-word layout step by
+     * step until its block reaches [MIN_OCCUPANCY] of the grown
+     * interior, stopping at the first size that both fits and reaches
+     * the floor. Only the search ceiling holding the size down counts:
+     * a layout short of the ceiling is constrained by the box itself
+     * and is returned unchanged, as are hyphenated and last-resort
+     * layouts, so the lettering order never hyphenates to chase size.
+     */
+    internal fun boostForOccupancy(
+        text: String,
+        availableWidth: Int,
+        availableHeight: Float,
+        grownWidth: Int,
+        grownHeight: Float,
+        choice: LayoutChoice,
+        maxSizePx: Float,
+        typeface: Typeface,
+        maxLines: Int,
+        isShout: Boolean,
+        stackWords: Boolean = false
+    ): LayoutChoice {
+        if (choice.hyphenated) return choice
+        if (choice.phase != "shrink" && choice.phase != "grow") return choice
+        if (occupancyOf(choice, grownWidth, grownHeight) >= MIN_OCCUPANCY) return choice
+        if (choice.paint.textSize < maxSizePx - 0.5f) return choice
+        val targetText = stackedTarget(text, maxLines, stackWords)
+        var best = choice
+        var size = choice.paint.textSize + 0.5f
+        repeat(12) {
+            val grown = tryCandidate(
+                targetText, text, availableWidth, availableHeight, size,
+                typeface, maxLines, isShout, hyphenate = false, phase = "shrink"
+            ) ?: tryCandidate(
+                targetText, text, grownWidth, grownHeight, size,
+                typeface, maxLines, isShout, hyphenate = false, phase = "grow"
+            ) ?: return best
+            best = grown
+            if (occupancyOf(grown, grownWidth, grownHeight) >= MIN_OCCUPANCY) return grown
+            size = size * 1.25f + 0.5f
+        }
+        return best
+    }
+
+    /**
+     * Largest fresh layout at or below [currentSizePx] whose placed
+     * block clears every rect in [accepted] while staying at or above
+     * the readable floor inside the grown interior. Null when even the
+     * floor still collides or cannot fit: the caller reports the unit.
+     */
+    private fun shrinkToClear(
+        text: String,
+        availableWidth: Int,
+        availableHeight: Float,
+        grownWidth: Int,
+        grownHeight: Float,
+        currentSizePx: Float,
+        minReadablePx: Float,
+        typeface: Typeface,
+        maxLines: Int,
+        isShout: Boolean,
+        narrowBubble: Boolean,
+        boxLeft: Float,
+        boxTop: Float,
+        boxWidth: Float,
+        boxHeight: Float,
+        accepted: List<PlacedRect>
+    ): LayoutChoice? {
+        var low = minReadablePx
+        var high = currentSizePx - 0.5f
+        if (high < low) return null
+        var best: LayoutChoice? = null
+        repeat(7) {
+            if (low > high) return best
+            val mid = (low + high) / 2f
+            val candidate = calculateBestLayout(
+                text = text,
+                availableWidth = availableWidth,
+                availableHeight = availableHeight,
+                grownWidth = grownWidth,
+                grownHeight = grownHeight,
+                maxSizePx = mid,
+                minSizePx = minReadablePx,
+                typeface = typeface,
+                maxLines = maxLines,
+                isShout = isShout,
+                narrowBubble = narrowBubble,
+                fallbackMinSizePx = minReadablePx
+            )
+            val rect = placedRect(boxLeft, boxTop, boxWidth, boxHeight, candidate)
+            if (fitsAtReadableFloor(candidate, minReadablePx, grownWidth, grownHeight) &&
+                accepted.none { it.intersects(rect) }
+            ) {
+                best = candidate
+                low = mid + 0.25f
+            } else {
+                high = mid - 0.25f
+            }
+        }
+        return best
+    }
+
     private fun makePaint(sizePx: Float, typeface: Typeface, isShout: Boolean) =
         TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
@@ -356,6 +639,45 @@ object Typesetter {
             layout.text.subSequence(layout.getLineStart(it), layout.getLineEnd(it)).toString().trim()
         }
 
+    /** Narrow-shout shaping: one word per line when the words fit the line cap. */
+    private fun stackedTarget(text: String, maxLines: Int, stackWords: Boolean): String {
+        if (!stackWords) return text
+        val words = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        return if (words.size in 2..maxLines) words.joinToString("\n") else text
+    }
+
+    /**
+     * One size trial: the whole-word (or, when [hyphenate],
+     * syllable-hyphenated) wrap at [sizePx] fits [widthPx] x [heightPx].
+     * A candidate is rejected when Android's own layout disagrees with the
+     * decided lines — that disagreement is exactly a silent mid-word split.
+     */
+    private fun tryCandidate(
+        targetText: String,
+        originalText: String,
+        widthPx: Int,
+        heightPx: Float,
+        sizePx: Float,
+        typeface: Typeface,
+        maxLines: Int,
+        isShout: Boolean,
+        hyphenate: Boolean,
+        phase: String
+    ): LayoutChoice? {
+        val paint = makePaint(sizePx, typeface, isShout)
+        val probe = TextPaint(paint)
+        val wrap = WordWrap.wrap(targetText, widthPx.toFloat(), sizePx, hyphenate) { s, size ->
+            probe.textSize = size
+            probe.measureText(s)
+        } ?: return null
+        if (wrap.lines.size > maxLines) return null
+        val layout = buildLayout(wrap.text, paint, widthPx, wrap.lines.size)
+        if (layout.height > heightPx) return null
+        if (layoutLines(layout) != wrap.lines) return null
+        if (WordWrap.hasUnhyphenatedMidWordSplit(originalText, wrap.lines)) return null
+        return LayoutChoice(layout, paint, wrap.text, wrap.lines, widthPx, wrap.hyphenated, phase)
+    }
+
     /**
      * Largest size in [minSizePx, maxSizePx] whose whole-word (or, when
      * [hyphenate], syllable-hyphenated) wrap fits [widthPx] x [heightPx].
@@ -375,26 +697,11 @@ object Typesetter {
         phase: String,
         stackWords: Boolean = false
     ): LayoutChoice? {
-        val targetText = if (stackWords) {
-            val words = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-            if (words.size in 2..maxLines) words.joinToString("\n") else text
-        } else {
-            text
-        }
-        fun candidate(sizePx: Float): LayoutChoice? {
-            val paint = makePaint(sizePx, typeface, isShout)
-            val probe = TextPaint(paint)
-            val wrap = WordWrap.wrap(targetText, widthPx.toFloat(), sizePx, hyphenate) { s, size ->
-                probe.textSize = size
-                probe.measureText(s)
-            } ?: return null
-            if (wrap.lines.size > maxLines) return null
-            val layout = buildLayout(wrap.text, paint, widthPx, wrap.lines.size)
-            if (layout.height > heightPx) return null
-            if (layoutLines(layout) != wrap.lines) return null
-            if (WordWrap.hasUnhyphenatedMidWordSplit(text, wrap.lines)) return null
-            return LayoutChoice(layout, paint, wrap.text, wrap.lines, widthPx, wrap.hyphenated, phase)
-        }
+        val targetText = stackedTarget(text, maxLines, stackWords)
+        fun candidate(sizePx: Float): LayoutChoice? = tryCandidate(
+            targetText, text, widthPx, heightPx, sizePx,
+            typeface, maxLines, isShout, hyphenate, phase
+        )
 
         var low = minSizePx
         var high = maxSizePx

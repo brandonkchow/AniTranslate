@@ -822,6 +822,22 @@ class PagePipeline(
             }
         }
 
+        // Fit-or-report: a unit the typesetter could not place inside its
+        // own enclosure at a readable size paints nothing (the wiped
+        // interior shows). Name each one so the run log explains every
+        // blank bubble on the shipped page.
+        for ((id, outcome) in currentOutcomes) {
+            if (outcome.reported) {
+                RunLogger.logPageEvent(
+                    context, currentPage.jobId, currentPage.pageIndex, "TYPESET_UNFIT",
+                    "Bubble #$id left unpainted: its English does not fit inside its own " +
+                        "enclosure at a readable size (phase=${outcome.phase}, decided " +
+                        String.format(java.util.Locale.US, "%.1f", outcome.fontSizePx) + "px, floor " +
+                        String.format(java.util.Locale.US, "%.1f", outcome.minReadablePx) + "px)"
+                )
+            }
+        }
+
         val finalFile = File(context.cacheDir, "final_${currentPage.id}.png")
         ImageScaler.saveBitmapPng(finalBmp, finalFile)
 
