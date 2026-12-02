@@ -74,7 +74,7 @@ object TextClassifier {
 
                 // Background print / signage: compact single-line horizontal kanji-heavy
                 // label without digits, Latin runs, or speech punctuation.
-                // ANIT1 guard: a header/narration bar is never SKIP on this ground
+                // Narration-bar guard: a header/narration bar is never SKIP on this ground
                 // alone. No enclosure flag reaches classify time (MergedBubble carries
                 // only box/text/vertical/source), so bar geometry is the proxy: a wide
                 // horizontal bar, or text sitting in the page-top header band just

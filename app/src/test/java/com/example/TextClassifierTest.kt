@@ -240,7 +240,7 @@ class TextClassifierTest {
         assertEquals(TextClass.DIALOGUE, TextClassifier.classify(horizontalStatement))
     }
 
-    // ---- ANIT1: narration/header guard over the background-print rule ----
+    // ---- Narration/header guard over the background-print rule ----
 
     @Test
     fun headerNarrationWithEnclosingContextIsNotSkippedOnPrintGround() {
