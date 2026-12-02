@@ -245,7 +245,30 @@ class PagePipeline(
             val detectorStartMs = System.currentTimeMillis()
             val regions: List<DetectedRegion> = try {
                 if (bubbleDetector.loadModel()) {
-                    bubbleDetector.detect(workingBmp)
+                    // Sub-threshold promotion: a candidate in [0.30, 0.50) survives when
+                    // the wipe stage's letter mask covers its box. The provider runs at
+                    // most once per page, only when such a candidate exists, and any
+                    // mask failure fails closed to the plain 0.50 cut.
+                    bubbleDetector.detect(
+                        workingBmp,
+                        promotionFloor = DetectorPostProcess.PROMOTION_FLOOR,
+                        ctdMaskProvider = {
+                            runCatching {
+                                com.example.pipeline.wipe.CtdTextMask.getInstance(context)
+                                    ?.segment(workingBmp)
+                            }.getOrNull()
+                        },
+                        onPromotion = { region, coverage ->
+                            RunLogger.logPageEvent(
+                                context, currentPage.jobId, currentPage.pageIndex, "DETECT_PROMOTE",
+                                "Promoted sub-threshold ${region.label} at " +
+                                    "x${(region.box[0] * 100).toInt()}..${(region.box[2] * 100).toInt()}% " +
+                                    "y${(region.box[1] * 100).toInt()}..${(region.box[3] * 100).toInt()}% " +
+                                    "(score ${String.format(java.util.Locale.US, "%.3f", region.score)}, " +
+                                    "mask cover ${String.format(java.util.Locale.US, "%.1f", coverage * 100)}%)"
+                            )
+                        }
+                    )
                 } else {
                     emptyList()
                 }

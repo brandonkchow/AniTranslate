@@ -98,10 +98,21 @@ class OnnxBubbleDetector(private val context: Context) {
      * Returns an empty list on any failure so the pipeline can transparently fall back.
      * Boxes are normalized to 0..1 against the source image, ordered in manga reading
      * order (top-to-bottom, then right-to-left).
+     *
+     * Promotion: candidates scoring at or above `promotionFloor` but below
+     * `scoreThreshold` are kept when the letter mask from `ctdMaskProvider` covers
+     * `promotionCoverage` of their box (see [DetectorPostProcess.regionsFromRawOutput]).
+     * The provider must return a page-size row-major mask for [bitmap] and is invoked
+     * at most once, only when such a candidate exists. With the defaults the result
+     * is exactly the plain threshold cut.
      */
     fun detect(
         bitmap: Bitmap,
-        scoreThreshold: Float = DEFAULT_SCORE_THRESHOLD
+        scoreThreshold: Float = DEFAULT_SCORE_THRESHOLD,
+        promotionFloor: Float = scoreThreshold,
+        ctdMaskProvider: (() -> BooleanArray?)? = null,
+        promotionCoverage: Float = DetectorPostProcess.PROMOTION_COVERAGE,
+        onPromotion: ((region: DetectedRegion, coverage: Float) -> Unit)? = null
     ): List<DetectedRegion> {
         val s = session ?: run { if (!loadModel()) return emptyList(); session } ?: return emptyList()
 
@@ -137,7 +148,11 @@ class OnnxBubbleDetector(private val context: Context) {
                             labelNames = LABELS,
                             srcWidth = srcW,
                             srcHeight = srcH,
-                            scoreThreshold = scoreThreshold
+                            scoreThreshold = scoreThreshold,
+                            promotionFloor = promotionFloor,
+                            ctdMaskProvider = ctdMaskProvider,
+                            promotionCoverage = promotionCoverage,
+                            onPromotion = onPromotion
                         )
                     }
                 }
@@ -269,11 +284,34 @@ data class DetectedRegion(
 object DetectorPostProcess {
 
     /**
+     * Floor below which a candidate is never promoted, even with mask cover.
+     * The [0.30, 0.50) band admits near-threshold misses for a mask check while
+     * the low-score query mass stays rejected without consulting the mask.
+     */
+    const val PROMOTION_FLOOR = 0.30f
+
+    /**
+     * Minimum fraction of a candidate's box covered by letter-mask pixels for
+     * promotion. Tight text boxes carry double-digit ink fractions, so 5% asks
+     * for roughly half the typical signal: real glyphs pass, stray specks fail.
+     */
+    const val PROMOTION_COVERAGE = 0.05f
+
+    /**
      * Turn the raw `labels` / `boxes` / `scores` tensors into normalized regions in
      * manga reading order.
      *
      * `boxes` arrive as xyxy in source-image pixels; we divide by the source dimensions
      * so the rest of the pipeline (which speaks 0..1) needs no special casing.
+     *
+     * Promotion: a candidate scoring below [scoreThreshold] but at or above
+     * [promotionFloor] is still kept when letter-mask pixels cover at least
+     * [promotionCoverage] of its box. The mask comes from [ctdMaskProvider], which
+     * is invoked at most once and only when such a candidate exists; a missing or
+     * wrongly-sized mask fails closed (no promotion). Every promotion is reported
+     * to [onPromotion] with its measured coverage so the caller can log it.
+     * With the defaults ([promotionFloor] = [scoreThreshold]) behaviour is
+     * exactly the plain threshold cut.
      */
     fun regionsFromRawOutput(
         labels: LongArray,
@@ -283,7 +321,11 @@ object DetectorPostProcess {
         labelNames: Array<String>,
         srcWidth: Int,
         srcHeight: Int,
-        scoreThreshold: Float
+        scoreThreshold: Float,
+        promotionFloor: Float = scoreThreshold,
+        ctdMaskProvider: (() -> BooleanArray?)? = null,
+        promotionCoverage: Float = PROMOTION_COVERAGE,
+        onPromotion: ((region: DetectedRegion, coverage: Float) -> Unit)? = null
     ): List<DetectedRegion> {
         if (srcWidth <= 0 || srcHeight <= 0) return emptyList()
         val w = srcWidth.toFloat()
@@ -291,9 +333,14 @@ object DetectorPostProcess {
 
         val found = ArrayList<DetectedRegion>()
         val limit = minOf(numQueries, labels.size, scores.size, boxes.size / 4)
+        // The mask is fetched lazily: most pages have no band candidate, and the
+        // segmentation behind the provider is the run's heaviest call after the
+        // detector itself. Fetched at most once, only when promotion is possible.
+        var maskRequested = false
+        var mask: BooleanArray? = null
         for (i in 0 until limit) {
             val score = scores[i]
-            if (score < scoreThreshold || score.isNaN()) continue
+            if (score.isNaN() || score < promotionFloor) continue
 
             val labelIdx = labels[i].toInt()
             if (labelIdx < 0 || labelIdx >= labelNames.size) continue
@@ -306,13 +353,51 @@ object DetectorPostProcess {
             val y2 = boxes[o + 3].coerceIn(0f, h) / h
             if (x2 <= x1 || y2 <= y1) continue
 
-            found += DetectedRegion(
+            val region = DetectedRegion(
                 label = labelNames[labelIdx],
                 score = score,
                 box = listOf(x1, y1, x2, y2)
             )
+            if (score >= scoreThreshold) {
+                found += region
+                continue
+            }
+            if (!maskRequested) {
+                maskRequested = true
+                mask = ctdMaskProvider?.invoke()?.takeIf { it.size == srcWidth * srcHeight }
+            }
+            val held = mask
+            if (held == null) continue
+            val coverage = maskCoverage(held, srcWidth, srcHeight, region.box)
+            if (coverage < promotionCoverage) continue
+            found += region
+            onPromotion?.invoke(region, coverage)
         }
         return sortReadingOrder(found)
+    }
+
+    /**
+     * Fraction of [box] (normalized xyxy) covered by set pixels in [mask], a
+     * row-major page-size map. Returns 0 for any malformed input, never throws:
+     * promotion evidence must fail closed, not crash the page.
+     */
+    fun maskCoverage(mask: BooleanArray, width: Int, height: Int, box: List<Float>): Float {
+        if (box.size != 4 || width <= 0 || height <= 0) return 0f
+        if (mask.size != width * height) return 0f
+        val x1 = (box[0] * width).toInt().coerceIn(0, width)
+        val y1 = (box[1] * height).toInt().coerceIn(0, height)
+        val x2 = (box[2] * width).toInt().coerceIn(0, width)
+        val y2 = (box[3] * height).toInt().coerceIn(0, height)
+        val area = (x2 - x1) * (y2 - y1)
+        if (area <= 0) return 0f
+        var hit = 0
+        for (y in y1 until y2) {
+            val row = y * width
+            for (x in x1 until x2) {
+                if (mask[row + x]) hit++
+            }
+        }
+        return hit.toFloat() / area.toFloat()
     }
 
     /**
