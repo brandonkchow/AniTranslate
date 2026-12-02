@@ -116,6 +116,25 @@ class LabelNoteTest {
     }
 
     @Test
+    fun `blank translation reports a zero-size outcome unlike a placed note`() {
+        val box = listOf(0.30f, 0.40f, 0.50f, 0.46f)
+        val blank = Bubble(
+            1, "中空の餌", box,
+            vertical = false, translated = "",
+            type = "floating", textClass = TextClass.LABEL
+        )
+        val blankOutcome = typeset(whiteBitmap(800, 800), listOf(blank)).outcomes.getValue(1)
+        assertTrue(blankOutcome.reported)
+        assertEquals(null, blankOutcome.rect)
+        assertEquals(0f, blankOutcome.fontSizePx, 0.001f)
+
+        val translated = blank.copy(translated = "Hollow bait")
+        val placed = typeset(whiteBitmap(800, 800), listOf(translated)).outcomes.getValue(1)
+        assertNotNull(placed.rect)
+        assertTrue(placed.fontSizePx >= placed.minReadablePx)
+    }
+
+    @Test
     fun `label without translation paints nothing`() {
         val box = listOf(0.30f, 0.40f, 0.50f, 0.46f)
         val label = Bubble(

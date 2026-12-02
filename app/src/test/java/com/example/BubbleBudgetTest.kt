@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.data.models.Bubble
+import com.example.data.models.TextClass
 import com.example.pipeline.typeset.BubbleBudget
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -61,5 +62,23 @@ class BubbleBudgetTest {
             1000, 1500
         )
         assertEquals(setOf(1), map.keys)
+    }
+
+    @Test
+    fun `label budget follows note capacity not the tiny label box`() {
+        val label = Bubble(
+            id = 1, text = "外と内", box = listOf(0.5f, 0.5f, 0.6f, 0.54f),
+            vertical = false, type = "floating", textClass = TextClass.LABEL
+        )
+        val b = BubbleBudget.budgetFor(label, 800, 800)!!
+        assertEquals(3, b.maxLines)
+        assertTrue(
+            "label hard budget must reflect note capacity, was ${b.hardChars}",
+            b.hardChars >= 200
+        )
+        assertTrue(
+            "label preferred budget must reflect note capacity, was ${b.preferredChars}",
+            b.preferredChars >= 150
+        )
     }
 }
