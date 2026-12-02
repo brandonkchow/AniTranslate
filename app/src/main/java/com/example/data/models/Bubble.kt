@@ -6,7 +6,9 @@ import org.json.JSONObject
 enum class TextClass {
     DIALOGUE,
     INFO,
-    SKIP
+    SKIP,
+    /** Small diagram text outside every bubble. Translated; never wiped; rendered as an adjacent note. */
+    LABEL
 }
 
 /**

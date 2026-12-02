@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import com.example.data.db.PageEntity
 import com.example.data.db.PageStatus
 import com.example.data.models.Bubble
+import com.example.data.models.TextClass
 import com.example.data.slots.ApiProvider
 import com.example.data.slots.ApiSlot
 import com.example.data.slots.ModelCatalogRefresher
@@ -19,6 +20,7 @@ import com.example.pipeline.detect.BubbleTextAnchor
 import com.example.pipeline.detect.BubbleTextMerger
 import com.example.pipeline.detect.DetectedRegion
 import com.example.pipeline.detect.DetectorPostProcess
+import com.example.pipeline.detect.LabelCandidates
 import com.example.pipeline.detect.OnnxBubbleDetector
 import com.example.pipeline.detect.TextClassifier
 import com.example.pipeline.image.ImageScaler
@@ -74,6 +76,14 @@ class PagePipeline(
          */
         fun workingFileName(pageId: Long, contentHash: String): String =
             "working_${pageId}_${contentHash.take(16)}.jpg"
+
+        /**
+         * Units the wipe stage may touch. Diagram labels keep their original
+         * pixels — their English ships as an adjacent note — so they never
+         * enter the wipe input at all.
+         */
+        fun wipeUnits(bubbles: List<Bubble>): List<Bubble> =
+            bubbles.filter { it.textClass != TextClass.LABEL }
 
         fun contentHash(file: File): String {
             val digest = java.security.MessageDigest.getInstance("SHA-256")
@@ -242,6 +252,66 @@ class PagePipeline(
                 emptyList()
             }
 
+            // Diagram labels: small text on diagrams that the detector never
+            // boxes but the letter mask still inks. Candidates come from the
+            // page-local mask — computed here at most once and reused by the
+            // wipe below — and each is read by Baberu. Any failure fails
+            // closed: the page ships without label notes, never with wrong
+            // ones. Label units bypass the classifier with their class set:
+            // they are translated and note-rendered, never wiped.
+            fun readLabelUnits(existing: List<Bubble>): List<Bubble> {
+                val holder = detectionLetterMask ?: runCatching {
+                    com.example.pipeline.wipe.CtdTextMask.getInstance(context)
+                        ?.segment(workingBmp)
+                        ?.let {
+                            com.example.pipeline.wipe.CtdLetterMask(
+                                it, workingBmp.width, workingBmp.height
+                            )
+                        }
+                }.getOrNull()?.also { detectionLetterMask = it } ?: return emptyList()
+                val mask = holder.resizedTo(workingBmp.width, workingBmp.height)
+                    ?: return emptyList()
+                val boxes = try {
+                    LabelCandidates.derive(
+                        mask, workingBmp.width, workingBmp.height,
+                        existing.map { it.box }, pageEnclosures
+                    )
+                } catch (t: Throwable) {
+                    return emptyList()
+                }
+                if (boxes.isEmpty()) return emptyList()
+                if (baberuModelManager.state.value !is BaberuModelManager.State.Ready) return emptyList()
+                if (!baberuModelManager.verifyAll()) return emptyList()
+                val out = ArrayList<Bubble>(boxes.size)
+                for (box in boxes) {
+                    val cropBox = padBoxClamped(box, 0.06f)
+                    val x1 = (cropBox[0] * workingBmp.width).toInt().coerceIn(0, (workingBmp.width - 1).coerceAtLeast(0))
+                    val y1 = (cropBox[1] * workingBmp.height).toInt().coerceIn(0, (workingBmp.height - 1).coerceAtLeast(0))
+                    val x2 = (cropBox[2] * workingBmp.width).toInt().coerceIn(x1 + 1, workingBmp.width)
+                    val y2 = (cropBox[3] * workingBmp.height).toInt().coerceIn(y1 + 1, workingBmp.height)
+                    val cropW = (x2 - x1).coerceAtLeast(1)
+                    val cropH = (y2 - y1).coerceAtLeast(1)
+                    val cropBmp = Bitmap.createBitmap(workingBmp, x1, y1, cropW, cropH)
+                    val text = try {
+                        baberuOcrReader.read(cropBmp)
+                    } catch (t: Throwable) {
+                        ""
+                    } finally {
+                        if (cropBmp !== workingBmp) cropBmp.recycle()
+                    }
+                    if (text.isBlank()) continue
+                    out += Bubble(
+                        id = existing.size + out.size + 1,
+                        text = text,
+                        box = box,
+                        vertical = false,
+                        type = "floating",
+                        textClass = TextClass.LABEL
+                    )
+                }
+                return out
+            }
+
             // ---- On-device geometry (OnnxBubbleDetector is the sole geometry source) ----
             val detectorBubbles: List<DetectedRegion>
             val detectorTextBubbles: List<DetectedRegion>
@@ -346,9 +416,21 @@ class PagePipeline(
                             "(score $score)"
                     )
                 }
+                // The detector found nothing croppable, but diagram labels live
+                // outside every detection: derive them from the letter mask.
+                val silentLabels = readLabelUnits(emptyList())
+                bubbles = silentLabels
+                for (b in silentLabels) {
+                    val boxStr = "[${String.format(java.util.Locale.US, "%.3f,%.3f,%.3f,%.3f", b.x1, b.y1, b.x2, b.y2)}]"
+                    RunLogger.logPageEvent(context, currentPage.jobId, currentPage.pageIndex, "DETECT_LABEL", "  #${b.id} $boxStr: \"${b.text.replace("\n", " ")}\"")
+                }
                 RunLogger.logPageEvent(
                     context, currentPage.jobId, currentPage.pageIndex, "DETECT_DONE",
-                    "0 text regions detected in ${detectorMs}ms. Page treated as silent/non-dialogue."
+                    if (silentLabels.isEmpty()) {
+                        "0 text regions detected in ${detectorMs}ms. Page treated as silent/non-dialogue."
+                    } else {
+                        "0 detector regions in ${detectorMs}ms; ${silentLabels.size} diagram label(s) from the letter mask."
+                    }
                 )
             } else {
                 // Fail closed if Baberu OCR models are not Ready (no fallback, no wipe of unread text).
@@ -501,6 +583,17 @@ class PagePipeline(
                             " y${(drop.box[1] * 100).toInt()}..${(drop.box[3] * 100).toInt()}%" +
                             " (score $score): ${drop.reason}"
                     )
+                }
+
+                // Diagram labels the detector never boxed, covered against the
+                // merged units above so detected text never doubles as a label.
+                val labels = readLabelUnits(bubbles)
+                if (labels.isNotEmpty()) {
+                    bubbles = bubbles + labels
+                    for (b in labels) {
+                        val labelBox = "[${String.format(java.util.Locale.US, "%.3f,%.3f,%.3f,%.3f", b.x1, b.y1, b.x2, b.y2)}]"
+                        RunLogger.logPageEvent(context, currentPage.jobId, currentPage.pageIndex, "DETECT_LABEL", "  #${b.id} $labelBox: \"${b.text.replace("\n", " ")}\"")
+                    }
                 }
 
                 val totalStageMs = detectorMs + ocrElapsedMs
@@ -720,7 +813,7 @@ class PagePipeline(
         // A unit whose ink the mask half-misses and whose enclosure cannot
         // complete is left untouched and named here, never smeared over.
         val wipeResult = com.example.pipeline.wipe.MaskWiper.wipeBubblesWithDecisions(
-            context, origBmp, bubbles, reuseLetterMask = detectionLetterMask
+            context, origBmp, wipeUnits(bubbles), reuseLetterMask = detectionLetterMask
         ) ?: run {
             val msg = com.example.pipeline.wipe.CtdModelManager.UNAVAILABLE_MESSAGE
             currentPage = currentPage.copy(status = PageStatus.FAILED, errorMessage = msg)
@@ -770,7 +863,7 @@ class PagePipeline(
             for (round in 1..SpaceAwareRetry.MAX_ROUNDS) {
                 val outcomes = currentOutcomes
                 val distressed = bubbles.filter { b ->
-                    b.visible && !b.isNonBalloon && b.id !in unrenderableIds && b.translated.isNotBlank() &&
+                    b.visible && !b.isNonBalloon && b.textClass != TextClass.LABEL && b.id !in unrenderableIds && b.translated.isNotBlank() &&
                         (SpaceAwareRetry.isDistressed(outcomes[b.id]) ||
                             (pageBudgets[b.id]?.let { b.translated.length > it.hardChars } == true))
                 }
@@ -836,6 +929,27 @@ class PagePipeline(
                 currentOutcomes = typeset.outcomes
                 currentPage = currentPage.copy(bubblesJson = Bubble.listToJsonString(bubbles))
                 onStatusUpdate(currentPage)
+            }
+        }
+
+        // Label notes: name every placed note (unit id, note rect) so the
+        // run log explains each note on the shipped page. A label with no
+        // fitting adjacent rect ships without a note rather than a wrong one.
+        for (b in bubbles) {
+            if (b.textClass != TextClass.LABEL || !b.visible) continue
+            val note = currentOutcomes[b.id]?.rect
+            if (note != null) {
+                RunLogger.logPageEvent(
+                    context, currentPage.jobId, currentPage.pageIndex, "LABEL_NOTE",
+                    "Label #${b.id} note placed " +
+                        "[${String.format(java.util.Locale.US, "%.0f,%.0f,%.0f,%.0f", note.left, note.top, note.right, note.bottom)}]px: " +
+                        "\"${b.translated.replace("\n", " ")}\""
+                )
+            } else {
+                RunLogger.logPageEvent(
+                    context, currentPage.jobId, currentPage.pageIndex, "LABEL_NOTE",
+                    "Label #${b.id} has no fitting adjacent rect — ships without a note"
+                )
             }
         }
 

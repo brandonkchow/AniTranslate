@@ -10,6 +10,7 @@ import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import com.example.data.models.Bubble
+import com.example.data.models.TextClass
 import com.example.utils.FontHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -150,8 +151,18 @@ object Typesetter {
         val densityScale = max(1.0f, max(bmpW, bmpH) / 1000f)
 
         val prepared = mutableListOf<PreparedBubble>()
+        val labelUnits = mutableListOf<Bubble>()
         for (bubble in bubbles) {
             if (!bubble.visible) continue
+
+            // Diagram labels are not typeset in place: their English ships as
+            // an adjacent note (label pass below). Skipped here, the label
+            // boxes join the obstacle set, so no neighbour paints over them.
+            if (bubble.textClass == TextClass.LABEL) {
+                // A restored label keeps its art untouched and takes no note.
+                if (!bubble.isRestored) labelUnits += bubble
+                continue
+            }
 
             // Out-of-scope types only (side_text). Free text (floating, detector
             // text_free) is typeset inside its own extent box (BACKLOG:13).
@@ -459,6 +470,124 @@ object Typesetter {
             canvas.translate(drawX, drawY)
             strokeLayout.draw(canvas)
             optimalLayout.draw(canvas)
+            canvas.restore()
+        }
+
+        // Label pass: each diagram label's English ships as an opaque note
+        // rect adjacent to the label box. The label art itself is never
+        // wiped, and every note is clipped to its own rect, so label pixels
+        // stay bit-identical and nothing paints outside a note. A label with
+        // no translation, no readable fit, or no clear adjacent rect takes no
+        // note (reported outcome, null rect) instead of a wrong one.
+        val platePaint = Paint().apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        val noteGap = 4f * densityScale
+        val notePad = 4f * densityScale
+        val maxNoteWidth = (bmpW * 0.34f).toInt().coerceAtLeast(60)
+        val maxNoteHeight = (bmpH * 0.20f).coerceAtLeast(60f)
+        for (label in labelUnits) {
+            val text = label.translated.trim()
+            val baseSizePx = label.fontSizeSp * densityScale
+            val minReadablePx = max(baseSizePx * 0.5f, 6f * densityScale)
+            if (text.isEmpty()) {
+                outcomes[label.id] = LayoutOutcome(
+                    bubbleId = label.id,
+                    phase = "label-note",
+                    hyphenated = false,
+                    fontSizePx = 0f,
+                    preferredSizePx = baseSizePx,
+                    minReadablePx = minReadablePx,
+                    clipped = false,
+                    reported = true,
+                    rect = null
+                )
+                continue
+            }
+            val choice = calculateBestLayout(
+                text = text,
+                availableWidth = maxNoteWidth,
+                availableHeight = maxNoteHeight,
+                grownWidth = maxNoteWidth,
+                grownHeight = maxNoteHeight,
+                maxSizePx = baseSizePx,
+                minSizePx = minReadablePx,
+                typeface = typeface,
+                maxLines = 3
+            )
+            if (choice.paint.textSize < minReadablePx - 0.01f) {
+                outcomes[label.id] = LayoutOutcome(
+                    bubbleId = label.id,
+                    phase = "label-note",
+                    hyphenated = choice.hyphenated,
+                    fontSizePx = choice.paint.textSize,
+                    preferredSizePx = baseSizePx,
+                    minReadablePx = minReadablePx,
+                    clipped = false,
+                    reported = true,
+                    rect = null
+                )
+                continue
+            }
+            val (blockWidth, blockHeight) = textBlockSize(choice)
+            val noteWidth = blockWidth + notePad * 2f
+            val noteHeight = blockHeight + notePad * 2f
+            val labelRect = PlacedRect(
+                label.x1 * bmpW, label.y1 * bmpH, label.x2 * bmpW, label.y2 * bmpH
+            )
+            val note = LabelNotes.placeNote(
+                label = labelRect,
+                noteWidth = noteWidth,
+                noteHeight = noteHeight,
+                pageWidth = bmpW.toFloat(),
+                pageHeight = bmpH.toFloat(),
+                obstacles = acceptedRects + labelRect,
+                gap = noteGap
+            )
+            onLayoutDecided?.invoke(
+                label.id, label.type, text, choice.lines, choice.hyphenated,
+                choice.paint.textSize, "label-note", choice.lines.size,
+                occupancyOf(choice, maxNoteWidth, maxNoteHeight)
+            )
+            if (note == null) {
+                outcomes[label.id] = LayoutOutcome(
+                    bubbleId = label.id,
+                    phase = "label-note",
+                    hyphenated = choice.hyphenated,
+                    fontSizePx = choice.paint.textSize,
+                    preferredSizePx = baseSizePx,
+                    minReadablePx = minReadablePx,
+                    clipped = false,
+                    reported = true,
+                    rect = null
+                )
+                android.util.Log.w(
+                    "Typesetter",
+                    "label #${label.id} reported: no clear adjacent rect — left without a note"
+                )
+                continue
+            }
+            acceptedRects += note
+            outcomes[label.id] = LayoutOutcome(
+                bubbleId = label.id,
+                phase = "label-note",
+                hyphenated = choice.hyphenated,
+                fontSizePx = choice.paint.textSize,
+                preferredSizePx = baseSizePx,
+                minReadablePx = minReadablePx,
+                clipped = false,
+                reported = false,
+                rect = note
+            )
+            canvas.save()
+            canvas.clipRect(note.left, note.top, note.right, note.bottom)
+            canvas.drawRect(note.left, note.top, note.right, note.bottom, platePaint)
+            canvas.translate(
+                note.left + (noteWidth - choice.layout.width) / 2f,
+                note.top + (noteHeight - choice.layout.height) / 2f
+            )
+            choice.layout.draw(canvas)
             canvas.restore()
         }
 
