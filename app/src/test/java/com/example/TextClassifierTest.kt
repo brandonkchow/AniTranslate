@@ -5,6 +5,7 @@ import com.example.data.models.TextClass
 import com.example.pipeline.detect.TextClassifier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -237,6 +238,32 @@ class TextClassifierTest {
         val horizontalStatement = Bubble(21, "あれはこいつだったのだ！！", listOf(0.7936f, 0.6807f, 0.9246f, 0.824f), vertical = false, type = "floating")
         assertEquals(TextClass.DIALOGUE, TextClassifier.classify(screamInBubble))
         assertEquals(TextClass.DIALOGUE, TextClassifier.classify(horizontalStatement))
+    }
+
+    // ---- ANIT1: narration/header guard over the background-print rule ----
+
+    @Test
+    fun headerNarrationWithEnclosingContextIsNotSkippedOnPrintGround() {
+        // Page-004 header narration (real sidecar boxes); each was killed by the
+        // background-print rule although it sits in the page-top header band.
+        val p004Id1 = Bubble(1, "午後七時十三分金曜日", listOf(0.404f, 0.014f, 0.844f, 0.060f), vertical = false, type = "floating")
+        val p004Id2 = Bubble(2, "金曜日", listOf(0.717f, 0.015f, 0.842f, 0.059f), vertical = false, type = "floating")
+        val p004Id3 = Bubble(3, "午後七時十三分", listOf(0.404f, 0.016f, 0.696f, 0.061f), vertical = false, type = "floating")
+        val p004Id5 = Bubble(5, "空座町", listOf(0.174f, 0.017f, 0.304f, 0.058f), vertical = false, type = "floating")
+        // Page-011 middle narration bar (real sidecar box).
+        val p011Id17 = Bubble(17, "＂死神＂なんてものの存在は", listOf(0.226f, 0.663f, 0.650f, 0.702f), vertical = false, type = "floating")
+
+        for (b in listOf(p004Id1, p004Id2, p004Id3, p004Id5, p011Id17)) {
+            assertNotEquals("narration unit '${b.text}' must NOT be SKIP", TextClass.SKIP, TextClassifier.classify(b))
+        }
+    }
+
+    @Test
+    fun compactSignageWithoutEnclosingContextStaysSkipped() {
+        // Compact mid-page kanji signage with no header-bar geometry: the guard
+        // must not rescue it.
+        val sign = Bubble(1, "営業中", listOf(0.40f, 0.40f, 0.52f, 0.44f), vertical = false, type = "floating")
+        assertEquals(TextClass.SKIP, TextClassifier.classify(sign))
     }
 
     @Test

@@ -74,8 +74,14 @@ object TextClassifier {
 
                 // Background print / signage: compact single-line horizontal kanji-heavy
                 // label without digits, Latin runs, or speech punctuation.
+                // ANIT1 guard: a header/narration bar is never SKIP on this ground
+                // alone. No enclosure flag reaches classify time (MergedBubble carries
+                // only box/text/vertical/source), so bar geometry is the proxy: a wide
+                // horizontal bar, or text sitting in the page-top header band just
+                // inside the page edge.
                 val kanjiCount = text.count { isKanji(it) }
-                if (lines == 1 && !hasDigit && maxLatin == 0 && !hasSpeechPunctuation(text) && kanjiCount >= 2 && h <= 0.08f) {
+                val isNarrationBar = w >= 0.28f || (bubble.y1 > 0.005f && bubble.y1 < 0.03f)
+                if (lines == 1 && !hasDigit && maxLatin == 0 && !hasSpeechPunctuation(text) && kanjiCount >= 2 && h <= 0.08f && !isNarrationBar) {
                     return TextClass.SKIP
                 }
             }
