@@ -47,6 +47,10 @@ object Typesetter {
             left >= boxLeft && top >= boxTop && right <= boxRight && bottom <= boxBottom
 
         val area: Float get() = (right - left).coerceAtLeast(0f) * (bottom - top).coerceAtLeast(0f)
+
+        /** This rect grown by [margin] on every side (halo paint reach). */
+        fun inflated(margin: Float): PlacedRect =
+            PlacedRect(left - margin, top - margin, right + margin, bottom + margin)
     }
 
     /**
@@ -287,6 +291,16 @@ object Typesetter {
         // Reported units keep their decided lines for the layout callback
         // and the retry loop, but paint nothing.
         val acceptedRects = mutableListOf<PlacedRect>()
+        // Units that paint nothing keep their original art: their boxes are
+        // obstacles from the start, so no neighbour's English (or its halo)
+        // is ever drawn over preserved text.
+        val preparedIds = prepared.mapTo(HashSet()) { it.bubble.id }
+        for (bubble in bubbles) {
+            if (!bubble.visible || bubble.id in preparedIds) continue
+            acceptedRects += PlacedRect(
+                bubble.x1 * bmpW, bubble.y1 * bmpH, bubble.x2 * bmpW, bubble.y2 * bmpH
+            )
+        }
         for (p in prepared) {
             val choice = p.choice ?: continue
             if (!fitsAtReadableFloor(choice, p.minReadablePx, p.grownWidth, p.grownHeight)) {
@@ -309,6 +323,7 @@ object Typesetter {
             )
             p.choice = boosted
             val rect = placedRect(p.leftPx, p.topPx, p.boxWidth, p.boxHeight, boosted)
+                .inflated(haloMargin(boosted.paint.textSize, densityScale))
             if (acceptedRects.any { it.intersects(rect) }) {
                 val shrunk = shrinkToClear(
                     text = p.text,
@@ -326,6 +341,7 @@ object Typesetter {
                     boxTop = p.topPx,
                     boxWidth = p.boxWidth,
                     boxHeight = p.boxHeight,
+                    densityScale = densityScale,
                     accepted = acceptedRects
                 )
                 if (shrunk == null) {
@@ -352,6 +368,7 @@ object Typesetter {
                 }
                 p.choice = shrunk
                 acceptedRects += placedRect(p.leftPx, p.topPx, p.boxWidth, p.boxHeight, shrunk)
+                    .inflated(haloMargin(shrunk.paint.textSize, densityScale))
             } else {
                 acceptedRects += rect
             }
@@ -478,6 +495,14 @@ object Typesetter {
     }
 
     /**
+     * Half the drawn halo stroke for [sizePx]: paint reaches this far past
+     * the modelled ink rect on every side, so boundary checks must use the
+     * inflated rect, not the fill rect.
+     */
+    internal fun haloMargin(sizePx: Float, densityScale: Float): Float =
+        (sizePx * 0.16f).coerceIn(2.5f * densityScale, 6.0f * densityScale) / 2f
+
+    /**
      * The block [choice] will paint, in page pixels: the ink block
      * centred in the box exactly the way the draw pass centres it
      * (the drawn layout is centre-aligned, so the widest line sits
@@ -578,6 +603,7 @@ object Typesetter {
         boxTop: Float,
         boxWidth: Float,
         boxHeight: Float,
+        densityScale: Float,
         accepted: List<PlacedRect>
     ): LayoutChoice? {
         var low = minReadablePx
@@ -602,6 +628,7 @@ object Typesetter {
                 fallbackMinSizePx = minReadablePx
             )
             val rect = placedRect(boxLeft, boxTop, boxWidth, boxHeight, candidate)
+                .inflated(haloMargin(candidate.paint.textSize, densityScale))
             if (fitsAtReadableFloor(candidate, minReadablePx, grownWidth, grownHeight) &&
                 accepted.none { it.intersects(rect) }
             ) {

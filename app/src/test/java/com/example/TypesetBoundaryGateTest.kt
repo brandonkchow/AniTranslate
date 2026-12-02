@@ -169,6 +169,34 @@ class TypesetBoundaryGateTest {
     }
 
     @Test
+    fun `a restored neighbour is an obstacle and is never painted over`() {
+        // Unit 2 is restored (its original text is preserved, never drawn
+        // over). Unit 1's placed block must clear unit 2's box, halo
+        // included, or unit 1 is reported instead of painting.
+        val box1 = listOf(0.10f, 0.05f, 0.20f, 0.20f)
+        val box2 = listOf(0.10f, 0.14f, 0.20f, 0.29f)
+        val unit1 = Bubble(1, "text one", box1, true,
+            "The old guardian beast of the shrine woke from its long slumber at dawn.", 14f, true, "bubble")
+        val unit2 = Bubble(2, "text two", box2, true, "", 14f, true, "bubble",
+            com.example.data.models.TextClass.DIALOGUE, com.example.data.models.UnitState.RESTORED)
+
+        val duo = typeset(whiteBitmap(1000, 1000), listOf(unit1, unit2))
+        val outcome1 = duo.outcomes.getValue(1)
+        if (outcome1.reported) {
+            assertNull(outcome1.rect)
+        } else {
+            val rect = outcome1.rect!!
+            val restored = Typesetter.PlacedRect(100f, 140f, 200f, 290f)
+            assertFalse(
+                "painted block incl. halo must clear the restored box ($rect)",
+                rect.inflated(Typesetter.haloMargin(outcome1.fontSizePx, 1.0f)).intersects(restored)
+            )
+        }
+        // Nothing at all is painted inside the restored unit's box.
+        assertTrue(inkInBox(duo.bitmap, box2).isEmpty())
+    }
+
+    @Test
     fun `text that cannot fit at the readable floor leaves its box blank instead of painting micro text`() {
         val box = listOf(0.40f, 0.40f, 0.50f, 0.50f)
         val longText = "The ancient chronicle of the mountain shrine records every festival, " +
