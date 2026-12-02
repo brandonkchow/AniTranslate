@@ -77,23 +77,88 @@ class WipeCoverageTest {
 
     @Test
     fun partialCoverWithInkOutsideBalloonFlagsUnrenderable() {
-        // Ink block 70..95 x 40..59 (520px) spans the balloon wall at 89:
-        // 140px sit on open paper outside. The mask covers cols 70..84
-        // (300px, ~58%). Widening would paint past the balloon boundary.
+        // Letters 70..84 x 40..59 (300px) inside the balloon plus a
+        // separate 92..95 x 40..59 block (80px) on open paper outside;
+        // the wall at 89 is wall, not letters, and belongs to neither.
+        // The mask covers the inside block (300px, ~79%). Widening
+        // would paint past the balloon boundary.
         val px = walledPage()
-        fill(px, 70, 40, 96, 60)
-        val unit = Bubble(7, "text", listOf(0.60f, 0.30f, 0.95f, 0.70f))
+        fill(px, 70, 40, 85, 60)
+        fill(px, 92, 40, 96, 60)
+        val unit = Bubble(7, "text", listOf(0.60f, 0.30f, 1.00f, 0.70f))
         val erase = eraseCovering(70, 40, 85, 60)
         val map = mapOf(px)
 
         val coverage = WipeGate.inkCoverage(px, erase, w, h, unit)
-        assertEquals(300f / 520f, coverage, 0.001f)
+        assertEquals(300f / 380f, coverage, 0.001f)
 
         val decision = WipeGate.decideUnitWipe(px, erase, w, h, unit, map)
         assertTrue("ink outside the balloon must flag: $decision", decision is WipeGate.UnitWipe.Unrenderable)
         decision as WipeGate.UnitWipe.Unrenderable
-        assertEquals(300f / 520f, decision.coverage, 0.001f)
+        assertEquals(300f / 380f, decision.coverage, 0.001f)
         assertTrue("reason must name the boundary: ${decision.reason}", decision.reason.contains("outside"))
+    }
+
+    @Test
+    fun wallInsideBoxMeasuresFullCoverAndWipesAsMasked() {
+        // The unit box 5..50 x 5..50 straddles the balloon's top-left
+        // corner, so the wall runs through the box. Letters 20..40 x
+        // 20..40 are fully mask-covered; the uncovered wall is not
+        // letters and must not drag cover below full.
+        val px = walledPage()
+        fill(px, 20, 20, 40, 40)
+        val unit = Bubble(7, "text", listOf(0.05f, 0.05f, 0.50f, 0.50f))
+        val erase = eraseCovering(20, 20, 40, 40)
+        val map = mapOf(px)
+
+        val coverage = WipeGate.inkCoverage(px, erase, w, h, unit)
+        assertEquals(1f, coverage, 0.0001f)
+
+        val decision = WipeGate.decideUnitWipe(px, erase, w, h, unit, map)
+        assertTrue("wall pixels inside the box must not count as letters: $decision", decision is WipeGate.UnitWipe.AsMasked)
+    }
+
+    @Test
+    fun absoluteResidueAboveCapWidens() {
+        // Ink block 30..69 x 40..59 (800px); the mask covers all but a
+        // 5x3 = 15px corner: 98.1% cover clears the fraction, but 15
+        // uncovered dark pixels are a glyph-scale miss, not speckle.
+        val px = walledPage()
+        fill(px, 30, 40, 70, 60)
+        val unit = Bubble(7, "text", listOf(0.20f, 0.30f, 0.80f, 0.70f))
+        val erase = eraseCovering(30, 40, 70, 60)
+        for (y in 40 until 43) for (x in 65 until 70) erase[y * w + x] = false
+        val map = mapOf(px)
+
+        val coverage = WipeGate.inkCoverage(px, erase, w, h, unit)
+        assertEquals(785f / 800f, coverage, 0.0001f)
+
+        val decision = WipeGate.decideUnitWipe(px, erase, w, h, unit, map)
+        assertTrue("15 uncovered pixels must widen, never wipe as masked: $decision", decision is WipeGate.UnitWipe.Widened)
+        decision as WipeGate.UnitWipe.Widened
+        assertTrue(
+            "widened rect ${decision.rect} must cover the full ink block 30..69 x 40..59",
+            decision.rect.x1 <= 30 && decision.rect.y1 <= 40 &&
+                decision.rect.x2 >= 70 && decision.rect.y2 >= 60
+        )
+    }
+
+    @Test
+    fun absoluteResidueAtCapStaysAsMasked() {
+        // Same block with exactly 10 uncovered pixels (5x2): at the
+        // cap the fraction rules and the wipe proceeds as masked.
+        val px = walledPage()
+        fill(px, 30, 40, 70, 60)
+        val unit = Bubble(7, "text", listOf(0.20f, 0.30f, 0.80f, 0.70f))
+        val erase = eraseCovering(30, 40, 70, 60)
+        for (y in 40 until 42) for (x in 65 until 70) erase[y * w + x] = false
+        val map = mapOf(px)
+
+        val coverage = WipeGate.inkCoverage(px, erase, w, h, unit)
+        assertEquals(790f / 800f, coverage, 0.0001f)
+
+        val decision = WipeGate.decideUnitWipe(px, erase, w, h, unit, map)
+        assertTrue("10 uncovered pixels are at the cap, wipe as masked: $decision", decision is WipeGate.UnitWipe.AsMasked)
     }
 
     @Test
