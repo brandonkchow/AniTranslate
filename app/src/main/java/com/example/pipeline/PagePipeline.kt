@@ -259,7 +259,7 @@ class PagePipeline(
             // closed: the page ships without label notes, never with wrong
             // ones. Label units bypass the classifier with their class set:
             // they are translated and note-rendered, never wiped.
-            fun readLabelUnits(existing: List<Bubble>): List<Bubble> {
+            suspend fun readLabelUnits(existing: List<Bubble>): List<Bubble> {
                 val holder = detectionLetterMask ?: runCatching {
                     com.example.pipeline.wipe.CtdTextMask.getInstance(context)
                         ?.segment(workingBmp)
