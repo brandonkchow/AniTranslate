@@ -119,6 +119,60 @@ class WipeCoverageTest {
     }
 
     @Test
+    fun clippedGlyphAtBoxEdgeCountsAsInkAndWidens() {
+        // A tight detector box clips a letter: the glyph block 20..26 x
+        // 44..55 (84px) is fused to the box's left edge. It is compact
+        // (7x12 in a 60x40 box, at most 30% span), so it is ink, not
+        // wall — and with the erase mask covering none of it the unit
+        // must widen, never wipe as masked over the letter.
+        val px = walledPage()
+        fill(px, 20, 44, 27, 56)
+        val unit = Bubble(7, "text", listOf(0.20f, 0.30f, 0.80f, 0.70f))
+        val erase = BooleanArray(w * h)
+        val map = mapOf(px)
+
+        val coverage = WipeGate.inkCoverage(px, erase, w, h, unit)
+        assertEquals(0f, coverage, 0.0001f)
+        assertEquals(84, WipeGate.uncoveredInteriorInk(px, erase, w, h, unit))
+
+        val decision = WipeGate.decideUnitWipe(px, erase, w, h, unit, map)
+        assertTrue("uncovered clipped letter must widen, never wipe as masked: $decision", decision is WipeGate.UnitWipe.Widened)
+        decision as WipeGate.UnitWipe.Widened
+        assertTrue(
+            "widened rect ${decision.rect} must cover the clipped glyph 20..26 x 44..55",
+            decision.rect.x1 <= 20 && decision.rect.y1 <= 44 &&
+                decision.rect.x2 >= 27 && decision.rect.y2 >= 56
+        )
+    }
+
+    @Test
+    fun clippedGlyphCountsTowardResidueCap() {
+        // Interior block 30..69 x 40..59 (800px) fully mask-covered,
+        // plus one 4x3 = 12px clipped glyph 76..79 x 44..46 fused to
+        // the box's right edge and uncovered: cover 800/812 clears
+        // the fraction, but 12 uncovered pixels exceed the cap.
+        val px = walledPage()
+        fill(px, 30, 40, 70, 60)
+        fill(px, 76, 44, 80, 47)
+        val unit = Bubble(7, "text", listOf(0.20f, 0.30f, 0.80f, 0.70f))
+        val erase = eraseCovering(30, 40, 70, 60)
+        val map = mapOf(px)
+
+        val coverage = WipeGate.inkCoverage(px, erase, w, h, unit)
+        assertEquals(800f / 812f, coverage, 0.0001f)
+        assertEquals(12, WipeGate.uncoveredInteriorInk(px, erase, w, h, unit))
+
+        val decision = WipeGate.decideUnitWipe(px, erase, w, h, unit, map)
+        assertTrue("12 uncovered clipped pixels exceed the cap, must widen: $decision", decision is WipeGate.UnitWipe.Widened)
+        decision as WipeGate.UnitWipe.Widened
+        assertTrue(
+            "widened rect ${decision.rect} must cover the clipped glyph 76..79 x 44..46",
+            decision.rect.x1 <= 76 && decision.rect.y1 <= 44 &&
+                decision.rect.x2 >= 80 && decision.rect.y2 >= 47
+        )
+    }
+
+    @Test
     fun absoluteResidueAboveCapWidens() {
         // Ink block 30..69 x 40..59 (800px); the mask covers all but a
         // 5x3 = 15px corner: 98.1% cover clears the fraction, but 15
