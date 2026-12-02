@@ -233,4 +233,58 @@ class BubbleTextMergerDropsTest {
         assertEquals(2, result.drops.size)
         assertTrue(result.drops.all { it.reason.isNotBlank() })
     }
+
+    // ---- a text region outside every bubble must be named, never skipped silently ---------
+
+    @Test
+    fun `a text region outside every bubble produces a named orphan drop`() {
+        // The detector drew a text block far from the only bubble: nothing is ever cropped
+        // from it, so the merge must name it with its box, score, and reason.
+        val bubble = DetectedRegion("bubble", 0.93f, listOf(0.05f, 0.05f, 0.30f, 0.30f))
+        val orphanBox = listOf(0.60f, 0.60f, 0.90f, 0.75f)
+        val orphan = DetectedRegion("text_bubble", 0.81f, orphanBox)
+        val inner = DetectedRegion("text_bubble", 0.88f, listOf(0.08f, 0.08f, 0.27f, 0.27f))
+
+        val drops = BubbleTextMerger.orphanTextDrops(
+            bubbles = listOf(bubble),
+            textBubbles = listOf(orphan, inner)
+        )
+
+        assertEquals(1, drops.size)
+        assertEquals(orphanBox, drops[0].box)
+        assertEquals(0.81f, drops[0].score)
+        assertEquals(BubbleTextMerger.DROP_ORPHAN_TEXT, drops[0].reason)
+    }
+
+    @Test
+    fun `text regions inside a bubble produce no orphan drops`() {
+        val bubble = DetectedRegion("bubble", 0.93f, listOf(0.05f, 0.05f, 0.45f, 0.30f))
+        val inner = DetectedRegion("text_bubble", 0.88f, listOf(0.10f, 0.08f, 0.40f, 0.26f))
+
+        val drops = BubbleTextMerger.orphanTextDrops(
+            bubbles = listOf(bubble),
+            textBubbles = listOf(inner)
+        )
+
+        assertTrue(drops.isEmpty())
+    }
+
+    // ---- one loss, one record -------------------------------------------------------------
+
+    @Test
+    fun `a lone blank reading in an unread bubble is named once across merge and strip`() {
+        val bubble = DetectedRegion("bubble", 0.93f, listOf(0.05f, 0.05f, 0.45f, 0.30f))
+        val blankBox = listOf(0.10f, 0.08f, 0.40f, 0.26f)
+
+        val result = BubbleTextMerger.mergeWithDrops(
+            bubbles = listOf(bubble),
+            vlm = listOf(BubbleTextMerger.VlmEntry(text = "", box = blankBox, score = 0.71f)),
+            srcWidth = PAGE_W,
+            srcHeight = PAGE_H
+        )
+        val partition = BubbleTextMerger.stripBlankUnits(result.merged)
+
+        assertEquals(1, result.drops.size + partition.dropped.size)
+        assertEquals(BubbleTextMerger.DROP_BLANK_UNIT, partition.dropped[0].reason)
+    }
 }

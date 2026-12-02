@@ -441,7 +441,8 @@ class PagePipeline(
                     )
                 }
 
-                for (drop in assembly.drops + stripped.dropped) {
+                for (drop in assembly.drops + stripped.dropped +
+                    BubbleTextMerger.orphanTextDrops(detectorBubbles, detectorTextBubbles)) {
                     val score = drop.score?.let {
                         String.format(java.util.Locale.US, "%.2f", it)
                     } ?: "unknown"
@@ -619,18 +620,6 @@ class PagePipeline(
                             RunLogger.logPageEvent(context, currentPage.jobId, currentPage.pageIndex, "TRANSLATE_ITEM", "  #${b.id}: \"${b.text.replace("\n", " ")}\" -> \"${b.translated.replace("\n", " ")}\"")
                         }
                     }
-                    bubbles.forEach { b ->
-                        if (b.isNonBalloon) return@forEach
-                        val loss = TranslationLineAudit.audit(b.id, b.text, b.translated)
-                        if (loss != null) {
-                            RunLogger.logPageEvent(
-                                context, currentPage.jobId, currentPage.pageIndex, "TRANSLATE_LINES",
-                                "Bubble #${loss.unitId}: source carries ${loss.sourceLines} text line(s) but " +
-                                    "translation carries ${loss.translatedLines} — " +
-                                    "${loss.lostLines} line(s) unaccounted for"
-                            )
-                        }
-                    }
                     currentPage = currentPage.copy(
                         bubblesJson = Bubble.listToJsonString(bubbles),
                         lastStageAttempted = ""
@@ -785,6 +774,20 @@ class PagePipeline(
 
         val finalFile = File(context.cacheDir, "final_${currentPage.id}.png")
         ImageScaler.saveBitmapPng(finalBmp, finalFile)
+
+        // Audit the text that actually ships: retry rewording and restored pages can both
+        // leave a unit shorter than its source, and the sidecar below is the shipped text.
+        TranslationLineAudit.auditAll(
+            bubbles.filter { !it.isNonBalloon }
+                .map { TranslationLineAudit.UnitText(it.id, it.text, it.translated) }
+        ).forEach { loss ->
+            RunLogger.logPageEvent(
+                context, currentPage.jobId, currentPage.pageIndex, "TRANSLATE_LINES",
+                "Bubble #${loss.unitId}: source carries ${loss.sourceLines} text line(s) but " +
+                    "translation carries ${loss.translatedLines} — " +
+                    "${loss.lostLines} line(s) unaccounted for"
+            )
+        }
 
         // Write sidecar JSON
         val sidecarFile = File(context.cacheDir, "sidecar_${currentPage.id}.json")

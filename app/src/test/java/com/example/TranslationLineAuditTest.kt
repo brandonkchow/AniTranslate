@@ -3,6 +3,7 @@ package com.example
 import com.example.pipeline.translate.TranslationLineAudit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -68,5 +69,34 @@ class TranslationLineAuditTest {
     fun `an empty source has nothing to lose`() {
         assertNull(TranslationLineAudit.audit(unitId = 9, source = "  ", translated = ""))
         assertNull(TranslationLineAudit.audit(unitId = 9, source = "", translated = ""))
+    }
+
+    @Test
+    fun `the shipped text after a retry-style replacement is what gets audited`() {
+        // A unit whose first translation covered all three source lines, then a shorter
+        // rewording replaced it before the sidecar write: auditing the shipped text must
+        // name the two lines the replacement left uncovered.
+        val shipped = TranslationLineAudit.UnitText(
+            id = 3,
+            source = "黒崎一護 15歳\n髪 オレンジ\n職業 高校生",
+            translated = "Ichigo Kurosaki"
+        )
+
+        val losses = TranslationLineAudit.auditAll(listOf(shipped))
+
+        assertEquals(1, losses.size)
+        assertEquals(TranslationLineAudit.LineLoss(unitId = 3, sourceLines = 3, translatedLines = 1), losses[0])
+    }
+
+    @Test
+    fun `shipped text covering every line stays quiet`() {
+        val losses = TranslationLineAudit.auditAll(
+            listOf(
+                TranslationLineAudit.UnitText(1, "うわっ\nこりゃドロ水だ！", "Whoa!\nMuddy water!"),
+                TranslationLineAudit.UnitText(2, "だから", "That's why!")
+            )
+        )
+
+        assertTrue(losses.isEmpty())
     }
 }

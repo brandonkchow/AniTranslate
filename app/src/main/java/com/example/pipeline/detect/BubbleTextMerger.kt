@@ -52,6 +52,7 @@ object BubbleTextMerger {
     const val DROP_BLANK_FLOATING = "blank reading outside any bubble"
     const val DROP_BLANK_IN_BUBBLE = "blank reading inside a bubble"
     const val DROP_BLANK_UNIT = "merged unit carries no text"
+    const val DROP_ORPHAN_TEXT = "text region outside any bubble, never cropped"
 
     /** A detected reading that reached no merged unit. Never constructed silently. */
     data class DroppedEntry(
@@ -145,9 +146,13 @@ object BubbleTextMerger {
                 .map { it.second }
 
             // Blank readings matched here are consumed — they never reach the floating path —
-            // so name them now: their boxes would otherwise vanish without a trace.
-            for (blank in ordered) {
-                if (blank.text.isBlank()) drops += DroppedEntry(blank.box, blank.score, DROP_BLANK_IN_BUBBLE)
+            // so name them now: their boxes would otherwise vanish without a trace. When the
+            // bubble holds no readable text at all, the blank-unit drop after the merge names
+            // the loss on its own: one loss, one record, never both.
+            if (ordered.any { it.text.isNotBlank() }) {
+                for (blank in ordered) {
+                    if (blank.text.isBlank()) drops += DroppedEntry(blank.box, blank.score, DROP_BLANK_IN_BUBBLE)
+                }
             }
 
             // Direction comes from the TEXT's own shape. Using the bubble outline instead is a
@@ -319,6 +324,18 @@ object BubbleTextMerger {
         }
         return UnitPartition(kept, dropped)
     }
+
+    /**
+     * Name detector text regions that sit outside every bubble. Nothing is ever cropped
+     * from them, so without this record they leave no trace after detection.
+     */
+    fun orphanTextDrops(
+        bubbles: List<DetectedRegion>,
+        textBubbles: List<DetectedRegion>
+    ): List<DroppedEntry> =
+        textBubbles
+            .filter { region -> bubbles.none { DetectorPostProcess.containsCenter(it.box, region.box) } }
+            .map { DroppedEntry(it.box, it.score, DROP_ORPHAN_TEXT) }
 
     /**
      * Decide text direction from the shape of the text block itself.

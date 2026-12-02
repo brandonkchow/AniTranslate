@@ -37,6 +37,17 @@ internal object TranslationLineAudit {
         }
     }
 
+    /** A unit's source text beside the translation that will actually ship. */
+    data class UnitText(
+        val id: Int,
+        val source: String,
+        val translated: String
+    )
+
+    /** Audit every unit's shipped text; one loss per unit that left lines uncovered. */
+    fun auditAll(units: List<UnitText>): List<LineLoss> =
+        units.mapNotNull { audit(it.id, it.source, it.translated) }
+
     /** Non-blank lines in [text]; blank padding lines are layout, not content. */
     fun textLineCount(text: String): Int = text.split("\n").count { it.isNotBlank() }
 }
