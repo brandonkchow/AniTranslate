@@ -52,12 +52,23 @@ object LabelCandidates {
      */
     const val CLUSTER_GAP_FRACTION = 0.75f
 
+    /**
+     * Ink-overlap coverage: a cluster is covered when at least this fraction
+     * of its ink pixels falls inside existing unit boxes or enclosures. The
+     * majority of its ink already belongs to a handled unit, so no note is
+     * derived; a cluster mostly outside stays a candidate wherever its
+     * centre lands. Calibrated at one half: the covered box-edge fixture
+     * measures 61% inside, the uncovered one 32%.
+     */
+    const val COVERED_INK_FRACTION = 0.5f
+
     private data class Component(
         var minX: Int,
         var minY: Int,
         var maxX: Int,
         var maxY: Int,
-        var pixels: Int
+        var pixels: Int,
+        var ink: IntArray = IntArray(0)
     ) {
         val height: Int get() = maxY - minY + 1
     }
@@ -93,7 +104,7 @@ object LabelCandidates {
             val boxWpx = c.maxX - c.minX + 1
             val boxHpx = c.maxY - c.minY + 1
             if (!passesGates(box, c.pixels, boxWpx * boxHpx, minInk)) continue
-            if (isCovered(box, unitBoxes, enclosures)) continue
+            if (isCovered(c, width, height, unitBoxes, enclosures)) continue
             out.add(box)
         }
         return out.sortedWith(DetectorPostProcess.readingOrderComparator { it })
@@ -139,7 +150,8 @@ object LabelCandidates {
                         }
                     }
                 }
-                out.add(Component(minX, minY, maxX, maxY, pixels))
+                // The flood queue holds exactly this component's ink pixels.
+                out.add(Component(minX, minY, maxX, maxY, pixels, queue.copyOfRange(0, tail)))
             }
         }
         return out
@@ -183,6 +195,7 @@ object LabelCandidates {
                 if (c.maxX > m.maxX) m.maxX = c.maxX
                 if (c.maxY > m.maxY) m.maxY = c.maxY
                 m.pixels += c.pixels
+                m.ink = m.ink + c.ink
             }
         }
         return merged.values.toList()
@@ -200,21 +213,43 @@ object LabelCandidates {
         return pixels.toDouble() / boxPixels >= MIN_DENSITY
     }
 
+    /**
+     * Whether handled units already cover this cluster's ink. Each ink pixel
+     * is tested against the unit boxes and enclosure bounds; the cluster is
+     * covered when [COVERED_INK_FRACTION] of its ink falls inside any of
+     * them. A cluster with no ink recorded fails closed to covered.
+     */
     private fun isCovered(
-        box: List<Float>,
+        cluster: Component,
+        width: Int,
+        height: Int,
         unitBoxes: List<List<Float>>,
         enclosures: List<EnclosureMap.Enclosure>
     ): Boolean {
-        if (box.size != 4) return true
-        val cx = (box[0] + box[2]) * 0.5f
-        val cy = (box[1] + box[3]) * 0.5f
-        for (u in unitBoxes) {
-            if (u.size != 4) continue
-            if (cx >= u[0] && cx <= u[2] && cy >= u[1] && cy <= u[3]) return true
+        if (cluster.ink.isEmpty()) return true
+        val rects = ArrayList<IntArray>(unitBoxes.size + enclosures.size)
+        fun addBox(b: List<Float>) {
+            if (b.size != 4) return
+            rects += intArrayOf(
+                (b[0] * width).toInt().coerceIn(0, width),
+                (b[1] * height).toInt().coerceIn(0, height),
+                (b[2] * width).toInt().coerceIn(0, width),
+                (b[3] * height).toInt().coerceIn(0, height)
+            )
         }
-        for (e in enclosures) {
-            if (e.containsCenter(box)) return true
+        for (u in unitBoxes) addBox(u)
+        for (e in enclosures) addBox(e.normalizedBounds)
+        var inside = 0
+        for (p in cluster.ink) {
+            val x = p % width
+            val y = p / width
+            for (r in rects) {
+                if (x >= r[0] && x < r[2] && y >= r[1] && y < r[3]) {
+                    inside++
+                    break
+                }
+            }
         }
-        return false
+        return inside.toDouble() / cluster.ink.size >= COVERED_INK_FRACTION
     }
 }

@@ -1,6 +1,7 @@
 package com.example.pipeline.typeset
 
 import com.example.data.models.Bubble
+import com.example.data.models.TextClass
 import kotlin.math.max
 
 /**
@@ -36,6 +37,17 @@ object BubbleBudget {
     const val PREFERRED_FONT_FRACTION = 0.75f
     private const val LINE_HEIGHT_FACTOR = 1.0f
 
+    /**
+     * Diagram-label note capacity: the note renderer grants a note up to
+     * this fraction of the page on each axis over at most this many lines
+     * (mirrors the label pass in Typesetter). Labels are budgeted against
+     * the note, never their tiny ink box, so their translations are not
+     * systematically over-shortened.
+     */
+    const val LABEL_NOTE_WIDTH_FRACTION = 0.34f
+    const val LABEL_NOTE_HEIGHT_FRACTION = 0.20f
+    const val LABEL_NOTE_MAX_LINES = 3
+
     data class Budget(
         val preferredChars: Int,
         val hardChars: Int,
@@ -45,6 +57,7 @@ object BubbleBudget {
 
     fun budgetFor(bubble: Bubble, bitmapWidth: Int, bitmapHeight: Int): Budget? {
         if (bitmapWidth <= 0 || bitmapHeight <= 0 || bubble.box.size < 4) return null
+        if (bubble.textClass == TextClass.LABEL) return noteBudgetFor(bubble, bitmapWidth, bitmapHeight)
         val densityScale = max(1.0f, max(bitmapWidth, bitmapHeight) / 1000f)
         val boxWidth = ((bubble.x2 - bubble.x1) * bitmapWidth).coerceAtLeast(24f)
         val boxHeight = ((bubble.y2 - bubble.y1) * bitmapHeight).coerceAtLeast(24f)
@@ -93,4 +106,34 @@ object BubbleBudget {
 
     fun budgetsFor(bubbles: List<Bubble>, bitmapWidth: Int, bitmapHeight: Int): Map<Int, Budget> =
         bubbles.mapNotNull { b -> budgetFor(b, bitmapWidth, bitmapHeight)?.let { b.id to it } }.toMap()
+
+    /**
+     * Note-capacity budget for one diagram label. Geometry mirrors the note
+     * renderer's granted maximum and readable floor (Typesetter label pass),
+     * so budget and fit cannot drift apart; the box-budget path above is
+     * untouched.
+     */
+    private fun noteBudgetFor(bubble: Bubble, bitmapWidth: Int, bitmapHeight: Int): Budget {
+        val densityScale = max(1.0f, max(bitmapWidth, bitmapHeight) / 1000f)
+        val grownWidth = (bitmapWidth * LABEL_NOTE_WIDTH_FRACTION).toInt().coerceAtLeast(60)
+        val grownHeight = (bitmapHeight * LABEL_NOTE_HEIGHT_FRACTION).coerceAtLeast(60f)
+        val baseSizePx = bubble.fontSizeSp * densityScale
+        val minReadablePx = max(baseSizePx * 0.5f, 6f * densityScale)
+        val preferredPx = baseSizePx * PREFERRED_FONT_FRACTION
+
+        fun capacity(fontPx: Float): Int {
+            val charsPerLine = grownWidth / (CHAR_WIDTH_FACTOR * fontPx)
+            val linesByHeight = (grownHeight / (LINE_HEIGHT_FACTOR * fontPx)).toInt()
+            val lines = linesByHeight.coerceIn(1, LABEL_NOTE_MAX_LINES)
+            return (charsPerLine * lines).toInt()
+        }
+
+        val charsPerLine = (grownWidth / (CHAR_WIDTH_FACTOR * preferredPx)).toInt().coerceAtLeast(1)
+        return Budget(
+            preferredChars = capacity(preferredPx).coerceAtLeast(1),
+            hardChars = capacity(minReadablePx).coerceAtLeast(1),
+            charsPerLine = charsPerLine,
+            maxLines = LABEL_NOTE_MAX_LINES
+        )
+    }
 }

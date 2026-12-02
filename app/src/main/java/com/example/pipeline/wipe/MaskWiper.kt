@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import com.example.data.models.Bubble
+import com.example.data.models.TextClass
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -78,7 +79,13 @@ object MaskWiper {
             val ctd = CtdTextMask.getInstance(context) ?: return@withContext null
             ctd.segment(sourceBitmap) ?: return@withContext null
         }
-        val active = bubbles.filter { it.visible && !it.isNonBalloon && !it.isRestored }
+        // Diagram labels are never wipe targets on any path: their original
+        // pixels stay bit-identical and their English ships as an adjacent
+        // note. Stated here so the pipeline and the editor re-render inherit
+        // the same invariant even when a label reaches this seam directly.
+        val active = bubbles.filter {
+            it.visible && !it.isNonBalloon && !it.isRestored && it.textClass != TextClass.LABEL
+        }
         if (active.isEmpty()) {
             return@withContext WipeResult(sourceBitmap.copy(Bitmap.Config.ARGB_8888, true), emptyList())
         }

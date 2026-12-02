@@ -280,10 +280,24 @@ class PagePipeline(
                     return emptyList()
                 }
                 if (boxes.isEmpty()) return emptyList()
-                if (baberuModelManager.state.value !is BaberuModelManager.State.Ready) return emptyList()
-                if (!baberuModelManager.verifyAll()) return emptyList()
+                if (baberuModelManager.state.value !is BaberuModelManager.State.Ready) {
+                    RunLogger.logPageEvent(
+                        context, currentPage.jobId, currentPage.pageIndex, "LABEL_DROP",
+                        "Diagram label derivation skipped: the OCR model is not ready — " +
+                            "page ships without label notes"
+                    )
+                    return emptyList()
+                }
+                if (!baberuModelManager.verifyAll()) {
+                    RunLogger.logPageEvent(
+                        context, currentPage.jobId, currentPage.pageIndex, "LABEL_DROP",
+                        "Diagram label derivation skipped: the OCR model files failed " +
+                            "verification — page ships without label notes"
+                    )
+                    return emptyList()
+                }
                 val out = ArrayList<Bubble>(boxes.size)
-                for (box in boxes) {
+                for ((index, box) in boxes.withIndex()) {
                     val cropBox = padBoxClamped(box, 0.06f)
                     val x1 = (cropBox[0] * workingBmp.width).toInt().coerceIn(0, (workingBmp.width - 1).coerceAtLeast(0))
                     val y1 = (cropBox[1] * workingBmp.height).toInt().coerceIn(0, (workingBmp.height - 1).coerceAtLeast(0))
@@ -299,7 +313,15 @@ class PagePipeline(
                     } finally {
                         if (cropBmp !== workingBmp) cropBmp.recycle()
                     }
-                    if (text.isBlank()) continue
+                    if (text.isBlank()) {
+                        RunLogger.logPageEvent(
+                            context, currentPage.jobId, currentPage.pageIndex, "LABEL_DROP",
+                            "Diagram label candidate #${index + 1} dropped, absent from the sidecar: " +
+                                "x${(box[0] * 100).toInt()}..${(box[2] * 100).toInt()}% " +
+                                "y${(box[1] * 100).toInt()}..${(box[3] * 100).toInt()}%: blank OCR text"
+                        )
+                        continue
+                    }
                     out += Bubble(
                         id = existing.size + out.size + 1,
                         text = text,
@@ -934,7 +956,7 @@ class PagePipeline(
 
         // Label notes: name every placed note (unit id, note rect) so the
         // run log explains each note on the shipped page. A label with no
-        // fitting adjacent rect ships without a note rather than a wrong one.
+        // note ships without one rather than a wrong one, and the log names why.
         for (b in bubbles) {
             if (b.textClass != TextClass.LABEL || !b.visible) continue
             val note = currentOutcomes[b.id]?.rect
@@ -946,9 +968,19 @@ class PagePipeline(
                         "\"${b.translated.replace("\n", " ")}\""
                 )
             } else {
+                // A missing note has three distinct causes; the run log names
+                // the real one from the recorded outcome instead of blaming
+                // placement for all three.
+                val outcome = currentOutcomes[b.id]
+                val cause = when {
+                    b.translated.isBlank() -> "has a blank translation — ships without a note"
+                    outcome != null && outcome.fontSizePx < outcome.minReadablePx - 0.01f ->
+                        "its English does not fit at a readable size — ships without a note"
+                    else -> "has no fitting adjacent rect — ships without a note"
+                }
                 RunLogger.logPageEvent(
                     context, currentPage.jobId, currentPage.pageIndex, "LABEL_NOTE",
-                    "Label #${b.id} has no fitting adjacent rect — ships without a note"
+                    "Label #${b.id} $cause"
                 )
             }
         }
