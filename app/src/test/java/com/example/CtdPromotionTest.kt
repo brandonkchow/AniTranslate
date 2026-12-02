@@ -196,7 +196,8 @@ class CtdPromotionTest {
     fun `mask provider is invoked at most once across band candidates`() {
         var calls = 0
         val out = run(rawOf(0.40f, 0.42f, 0.35f), { calls++; maskWith(625) })
-        assertEquals(3, out.size)
+        // Three paired queries over one box: one segmentation, one surviving region.
+        assertEquals(1, out.size)
         assertEquals(1, calls)
     }
 }

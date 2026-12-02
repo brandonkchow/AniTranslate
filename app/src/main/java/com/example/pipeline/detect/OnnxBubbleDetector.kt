@@ -386,8 +386,14 @@ object DetectorPostProcess {
         val survivors = promoted.filterNot { (region, _) ->
             kept.any { k -> k.label == region.label && iou(k.box, region.box) >= DUPLICATE_IOU }
         }
-        survivors.forEach { (region, coverage) -> onPromotion?.invoke(region, coverage) }
-        return sortReadingOrder(kept + survivors.map { it.first })
+        // The returned set is deduplicated per label: paired queries over one text
+        // box (kept/kept, promoted/promoted, or kept/promoted) must reach downstream
+        // as a single region, or the same text is cropped and read twice. Promotions
+        // are reported only for regions that actually survive.
+        val combined = suppressDuplicates(kept + survivors.map { it.first })
+        survivors.filter { (region, _) -> combined.contains(region) }
+            .forEach { (region, coverage) -> onPromotion?.invoke(region, coverage) }
+        return sortReadingOrder(combined)
     }
 
     /**
