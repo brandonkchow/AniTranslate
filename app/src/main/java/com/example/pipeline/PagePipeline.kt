@@ -298,6 +298,20 @@ class PagePipeline(
 
             if (cropBoxes.isEmpty()) {
                 bubbles = emptyList()
+                // Nothing will be cropped, but a detected text region outside every bubble
+                // still gets named — it must not leave only an aggregate count behind.
+                for (drop in BubbleTextMerger.orphanTextDrops(detectorBubbles, detectorTextBubbles)) {
+                    val score = drop.score?.let {
+                        String.format(java.util.Locale.US, "%.2f", it)
+                    } ?: "unknown"
+                    RunLogger.logPageEvent(
+                        context, currentPage.jobId, currentPage.pageIndex, "DETECT_DROP",
+                        "Detected text dropped during assembly: ${drop.reason} at " +
+                            "x${(drop.box[0] * 100).toInt()}..${(drop.box[2] * 100).toInt()}% " +
+                            "y${(drop.box[1] * 100).toInt()}..${(drop.box[3] * 100).toInt()}% " +
+                            "(score $score)"
+                    )
+                }
                 RunLogger.logPageEvent(
                     context, currentPage.jobId, currentPage.pageIndex, "DETECT_DONE",
                     "0 text regions detected in ${detectorMs}ms. Page treated as silent/non-dialogue."
