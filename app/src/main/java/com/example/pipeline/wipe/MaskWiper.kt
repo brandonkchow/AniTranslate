@@ -52,7 +52,25 @@ object MaskWiper {
         bubbles: List<Bubble>,
         tierOverride: WipeTier? = null,
         reuseLetterMask: CtdLetterMask? = null
-    ): Bitmap? = withContext(Dispatchers.Default) {
+    ): Bitmap? = wipeBubblesWithDecisions(context, sourceBitmap, bubbles, tierOverride, reuseLetterMask)?.bitmap
+
+    /** A wiped page plus the per-unit cover decision behind every unit. */
+    data class WipeResult(val bitmap: Bitmap, val decisions: List<WipeGate.UnitWipe>)
+
+    /**
+     * Wipe [sourceBitmap] for [bubbles], measuring per-unit ink cover from
+     * the same segmentation above (never a second model pass). A unit the
+     * mask half-misses is wiped to its full ink inside its own enclosure;
+     * a unit whose ink cannot be covered inside its enclosure is left
+     * untouched and reported in [WipeResult.decisions] for the run log.
+     */
+    suspend fun wipeBubblesWithDecisions(
+        context: Context,
+        sourceBitmap: Bitmap,
+        bubbles: List<Bubble>,
+        tierOverride: WipeTier? = null,
+        reuseLetterMask: CtdLetterMask? = null
+    ): WipeResult? = withContext(Dispatchers.Default) {
         val w = sourceBitmap.width; val h = sourceBitmap.height
         val seg = reuseLetterMask?.resizedTo(w, h) ?: run {
             val ctdManager = CtdModelManager.getInstance(context)
@@ -61,24 +79,71 @@ object MaskWiper {
             ctd.segment(sourceBitmap) ?: return@withContext null
         }
         val active = bubbles.filter { it.visible && !it.isNonBalloon && !it.isRestored }
-        if (active.isEmpty()) return@withContext sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
-        val boxes = active.map { floatArrayOf(it.x1, it.y1, it.x2, it.y2) }
+        if (active.isEmpty()) {
+            return@withContext WipeResult(sourceBitmap.copy(Bitmap.Config.ARGB_8888, true), emptyList())
+        }
         val srcPx = IntArray(w * h)
         sourceBitmap.getPixels(srcPx, 0, w, 0, 0, w, h)
-        val erase = MaskComposite.eraseMask(seg, w, h, boxes)
-        // Safety net: glyph-scaled interior ink components the learned
-        // mask scored below threshold (page-09 id11 dash) are erased by
-        // the component rule; edge-touching and art-sized blobs survive.
-        val missed = MaskComposite.interiorComponentMask(srcPx, w, h, boxes)
-        for (i in erase.indices) if (missed[i]) erase[i] = true
-        if (erase.none { it }) return@withContext sourceBitmap.copy(Bitmap.Config.ARGB_8888, true)
+        fun baseEraseFor(units: List<Bubble>): BooleanArray {
+            val boxes = units.map { floatArrayOf(it.x1, it.y1, it.x2, it.y2) }
+            val erase = MaskComposite.eraseMask(seg, w, h, boxes)
+            // Safety net: glyph-scaled interior ink components the learned
+            // mask scored below threshold (page-09 id11 dash) are erased by
+            // the component rule; edge-touching and art-sized blobs survive.
+            val missed = MaskComposite.interiorComponentMask(srcPx, w, h, boxes)
+            for (i in erase.indices) if (missed[i]) erase[i] = true
+            return erase
+        }
+        var erase = baseEraseFor(active)
+        // The enclosure map is classical measurement from these same
+        // pixels, so it shares the erase grid exactly. Built lazily: full
+        // cover needs no widening and no map.
+        val coverages = active.associateWith { WipeGate.inkCoverage(srcPx, erase, w, h, it) }
+        val map = if (coverages.values.any { it < WipeGate.FULL_INK_COVERAGE }) {
+            runCatching {
+                EnclosureMap.build(FloatArray(srcPx.size) { BubbleInterior.luminance(srcPx[it]) }, w, h)
+            }.getOrNull()
+        } else null
+        val decisions = active.map { WipeGate.decideUnitWipe(srcPx, erase, w, h, it, map, coverages.getValue(it)) }
+        val unrenderable = decisions
+            .filterIsInstance<WipeGate.UnitWipe.Unrenderable>()
+            .mapTo(HashSet()) { it.unitId }
+        val renderable = active.filter { it.id !in unrenderable }
+        if (unrenderable.isNotEmpty()) {
+            if (renderable.isEmpty()) {
+                return@withContext WipeResult(sourceBitmap.copy(Bitmap.Config.ARGB_8888, true), decisions)
+            }
+            erase = baseEraseFor(renderable)
+        }
+        for (d in decisions) {
+            if (d !is WipeGate.UnitWipe.Widened || d.unitId in unrenderable) continue
+            val r = d.rect
+            for (y in r.y1 until r.y2) for (x in r.x1 until r.x2) {
+                val p = y * w + x
+                if (map != null && map.enclosureIds[p] == d.enclosureId) erase[p] = true
+            }
+        }
+        if (unrenderable.isNotEmpty()) {
+            // Kept units' boxes can overlap a left-untouched unit; its art
+            // stays bit-identical, so their wipe stops at its box edge.
+            for (b in active) {
+                if (b.id !in unrenderable) continue
+                val x1 = (b.x1 * w).toInt().coerceIn(0, w); val x2 = (b.x2 * w).toInt().coerceIn(0, w)
+                val y1 = (b.y1 * h).toInt().coerceIn(0, h); val y2 = (b.y2 * h).toInt().coerceIn(0, h)
+                for (y in y1 until y2) for (x in x1 until x2) erase[y * w + x] = false
+            }
+        }
+        if (erase.none { it }) {
+            return@withContext WipeResult(sourceBitmap.copy(Bitmap.Config.ARGB_8888, true), decisions)
+        }
 
         val tier = tierOverride ?: resolvedTier(context)
         if (tier == WipeTier.BEST) {
             val manager = InpaintModelManager.getInstance(context)
             val lama = LamaFiller.getInstance(manager.modelFile)
+            val boxes = renderable.map { floatArrayOf(it.x1, it.y1, it.x2, it.y2) }
             if (lama != null) {
-                lama.fill(sourceBitmap, erase, boxes)?.let { return@withContext it }
+                lama.fill(sourceBitmap, erase, boxes)?.let { return@withContext WipeResult(it, decisions) }
                 Log.w(TAG, "Best tier: LaMa fill returned null, falling back to nearest")
             } else {
                 Log.w(TAG, "Best tier requested but LaMa model absent, using Standard fill")
@@ -86,6 +151,6 @@ object MaskWiper {
         }
 
         val out = MaskComposite.compositeNearestWH(srcPx, w, h, erase)
-        Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+        WipeResult(Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888), decisions)
     }
 }

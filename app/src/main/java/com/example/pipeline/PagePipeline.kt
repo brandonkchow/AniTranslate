@@ -717,7 +717,9 @@ class PagePipeline(
         // Mask wipe (Step 1, prompt 20261118): learned CTD mask, tier from
         // settings. Null means the mask path cannot run; fail the page
         // closed with the named message, never a silent component fallback.
-        val wipedBmp = com.example.pipeline.wipe.MaskWiper.wipeBubbles(
+        // A unit whose ink the mask half-misses and whose enclosure cannot
+        // complete is left untouched and named here, never smeared over.
+        val wipeResult = com.example.pipeline.wipe.MaskWiper.wipeBubblesWithDecisions(
             context, origBmp, bubbles, reuseLetterMask = detectionLetterMask
         ) ?: run {
             val msg = com.example.pipeline.wipe.CtdModelManager.UNAVAILABLE_MESSAGE
@@ -725,6 +727,26 @@ class PagePipeline(
             RunLogger.logPageEvent(context, currentPage.jobId, currentPage.pageIndex, "ERROR", "Wipe failed: $msg")
             onStatusUpdate(currentPage)
             return@withContext currentPage
+        }
+        val wipedBmp = wipeResult.bitmap
+        val unrenderableIds = wipeResult.decisions
+            .filterIsInstance<com.example.pipeline.wipe.WipeGate.UnitWipe.Unrenderable>()
+            .mapTo(HashSet()) { it.unitId }
+        for (d in wipeResult.decisions) {
+            if (d !is com.example.pipeline.wipe.WipeGate.UnitWipe.Unrenderable) continue
+            RunLogger.logPageEvent(
+                context, currentPage.jobId, currentPage.pageIndex, "WIPE_UNRENDERABLE",
+                "Bubble #${d.unitId} left unpainted: its wipe covers " +
+                    String.format(java.util.Locale.US, "%.1f", d.coverage * 100) +
+                    "% of its ink and cannot widen inside its own enclosure " +
+                    "(${d.reason}); original art kept"
+            )
+        }
+        // Left-untouched units keep their original art: excluded from paint
+        // everywhere below, and the typesetter holds their boxes as
+        // obstacles so no neighbour paints over the preserved text.
+        var typesetBubbles = bubbles.map { b ->
+            if (b.id in unrenderableIds) b.copy(unitState = com.example.data.models.UnitState.RESTORED) else b
         }
         val wipedFile = File(context.cacheDir, "wiped_${currentPage.id}.png")
         ImageScaler.saveBitmapPng(wipedBmp, wipedFile)
@@ -736,7 +758,7 @@ class PagePipeline(
         RunLogger.logPageEvent(context, currentPage.jobId, currentPage.pageIndex, "TYPESET_START", "Typesetting manga fonts & layout")
         onStatusUpdate(currentPage)
 
-        var typeset = Typesetter.typesetBubbles(context, wipedBmp, bubbles)
+        var typeset = Typesetter.typesetBubbles(context, wipedBmp, typesetBubbles)
         var finalBmp = typeset.bitmap
         var currentOutcomes = typeset.outcomes
 
@@ -755,7 +777,7 @@ class PagePipeline(
             for (round in 1..SpaceAwareRetry.MAX_ROUNDS) {
                 val outcomes = currentOutcomes
                 val distressed = bubbles.filter { b ->
-                    b.visible && !b.isNonBalloon && b.translated.isNotBlank() &&
+                    b.visible && !b.isNonBalloon && b.id !in unrenderableIds && b.translated.isNotBlank() &&
                         (SpaceAwareRetry.isDistressed(outcomes[b.id]) ||
                             (pageBudgets[b.id]?.let { b.translated.length > it.hardChars } == true))
                 }
@@ -787,6 +809,9 @@ class PagePipeline(
                             "Bubble #${b.id} reworded round $round: ${b.translated.length} -> ${accepted.length} chars (target $target)"
                         )
                         bubbles = bubbles.map { if (it.id == b.id) it.copy(translated = accepted) else it }
+                        typesetBubbles = bubbles.map { t ->
+                            if (t.id in unrenderableIds) t.copy(unitState = com.example.data.models.UnitState.RESTORED) else t
+                        }
                         acceptedIds.add(b.id)
                         changed = true
                     } else {
@@ -797,7 +822,7 @@ class PagePipeline(
                     }
                 }
                 if (!changed) break
-                typeset = Typesetter.typesetBubbles(context, wipedBmp, bubbles)
+                typeset = Typesetter.typesetBubbles(context, wipedBmp, typesetBubbles)
                 // Acceptance was provisional: a shorter string can typeset
                 // worse. Revert any accepted unit whose new outcome is
                 // worse on measured axes, then re-typeset once more.
@@ -809,11 +834,14 @@ class PagePipeline(
                     bubbles = bubbles.map { b ->
                         if (b.id in worse) b.copy(translated = standing[b.id] ?: b.translated) else b
                     }
+                    typesetBubbles = bubbles.map { t ->
+                        if (t.id in unrenderableIds) t.copy(unitState = com.example.data.models.UnitState.RESTORED) else t
+                    }
                     RunLogger.logPageEvent(
                         context, currentPage.jobId, currentPage.pageIndex, "SPACE_RETRY",
                         "Round $round: reverted ${worse.size} rewording(s) that typeset worse: $worse"
                     )
-                    typeset = Typesetter.typesetBubbles(context, wipedBmp, bubbles)
+                    typeset = Typesetter.typesetBubbles(context, wipedBmp, typesetBubbles)
                 }
                 finalBmp = typeset.bitmap
                 currentOutcomes = typeset.outcomes

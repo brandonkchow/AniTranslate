@@ -160,4 +160,108 @@ object WipeGate {
             val parts = f.components.joinToString(",") { "${it.pixels}px(${it.width}x${it.height})" }
             "COVERAGE-FLAG unit ${f.unitId}: ${f.components.size} uncovered glyph component(s): $parts"
         }
+
+    /**
+     * Fraction of a unit's ink that must sit under the erase mask for the
+     * wipe to proceed as masked. Below this the wipe either widens to the
+     * unit's full ink inside its own enclosure or the unit is reported
+     * unrenderable; a partial mask shape is never wiped and painted over.
+     */
+    const val FULL_INK_COVERAGE = 0.98f
+
+    /** Page-pixel rect, [x1,y1] inclusive, [x2,y2] exclusive. */
+    data class WipeRect(val x1: Int, val y1: Int, val x2: Int, val y2: Int)
+
+    /**
+     * Per-unit wipe decision from the measured mask cover. [AsMasked] wipes
+     * the erase mask as computed; [Widened] additionally erases [rect],
+     * which always stays inside the unit's box and its enclosure;
+     * [Unrenderable] wipes and paints nothing — the run log names the unit
+     * and its original art is left untouched.
+     */
+    sealed interface UnitWipe {
+        val unitId: Int
+        val coverage: Float
+        data class AsMasked(override val unitId: Int, override val coverage: Float) : UnitWipe
+        data class Widened(
+            override val unitId: Int,
+            override val coverage: Float,
+            val rect: WipeRect,
+            val enclosureId: Int
+        ) : UnitWipe
+        data class Unrenderable(
+            override val unitId: Int,
+            override val coverage: Float,
+            val reason: String
+        ) : UnitWipe
+    }
+
+    /**
+     * Fraction of the unit's ink (dark pixels inside its box) covered by
+     * [erase]. 1 when the box holds no ink or is empty: nothing to wipe.
+     */
+    fun inkCoverage(
+        original: IntArray, erase: BooleanArray, w: Int, h: Int, b: Bubble
+    ): Float {
+        if (original.size != w * h || erase.size != w * h || w <= 0 || h <= 0) return 1f
+        val (x1, y1, x2, y2) = boxPx(b, w, h)
+        if (x2 <= x1 || y2 <= y1) return 1f
+        var ink = 0; var covered = 0
+        for (y in y1 until y2) for (x in x1 until x2) {
+            val p = y * w + x
+            if (BubbleInterior.luminance(original[p]) <= DARK_LUMINANCE) {
+                ink++
+                if (erase[p]) covered++
+            }
+        }
+        if (ink == 0) return 1f
+        return covered.toFloat() / ink
+    }
+
+    /**
+     * Decide one unit's wipe from its measured cover. Full cover wipes as
+     * masked; partial cover widens to the unit's full ink inside its own
+     * enclosure, or reports the unit unrenderable when any of its ink sits
+     * outside the enclosure it adopted (or it adopted none), since widening
+     * there would paint past the balloon boundary.
+     */
+    fun decideUnitWipe(
+        original: IntArray, erase: BooleanArray, w: Int, h: Int, b: Bubble,
+        map: EnclosureMap?, coverage: Float = inkCoverage(original, erase, w, h, b)
+    ): UnitWipe {
+        if (coverage >= FULL_INK_COVERAGE) return UnitWipe.AsMasked(b.id, coverage)
+        if (map == null) {
+            return UnitWipe.Unrenderable(b.id, coverage, "no measured enclosure to widen inside")
+        }
+        val enclosure = map.findEnclosureForBox(b.box)
+            ?: return UnitWipe.Unrenderable(b.id, coverage, "unit sits outside every measured enclosure")
+        if (map.width != w || map.height != h || map.enclosureIds.size != w * h) {
+            return UnitWipe.Unrenderable(b.id, coverage, "enclosure map does not match the page size")
+        }
+        val (x1, y1, x2, y2) = boxPx(b, w, h)
+        var minX = w; var minY = h; var maxX = -1; var maxY = -1
+        var outside = 0
+        for (y in y1 until y2) for (x in x1 until x2) {
+            val p = y * w + x
+            if (BubbleInterior.luminance(original[p]) > DARK_LUMINANCE) continue
+            if (x < minX) minX = x; if (x > maxX) maxX = x
+            if (y < minY) minY = y; if (y > maxY) maxY = y
+            if (map.enclosureIds[p] != enclosure.id) outside++
+        }
+        if (maxX < 0) return UnitWipe.AsMasked(b.id, coverage)
+        if (outside > 0) {
+            return UnitWipe.Unrenderable(
+                b.id, coverage,
+                "$outside ink pixel(s) outside the balloon boundary"
+            )
+        }
+        val eb = enclosure.pixelBounds
+        val rect = WipeRect(
+            maxOf(minX - 1, x1, eb[0], 0),
+            maxOf(minY - 1, y1, eb[1], 0),
+            minOf(maxX + 2, x2, eb[2] + 1, w),
+            minOf(maxY + 2, y2, eb[3] + 1, h)
+        )
+        return UnitWipe.Widened(b.id, coverage, rect, enclosure.id)
+    }
 }
