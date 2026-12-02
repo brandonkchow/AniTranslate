@@ -27,6 +27,7 @@ import com.example.pipeline.read.BaberuOcrReader
 import com.example.pipeline.router.KeyRouter
 import com.example.pipeline.router.PipelineStage
 import com.example.pipeline.translate.SpaceAwareRetry
+import com.example.pipeline.translate.TranslationLineAudit
 import com.example.pipeline.typeset.BubbleBudget
 import com.example.pipeline.typeset.Typesetter
 import com.example.utils.RunLogger
@@ -276,21 +277,23 @@ class PagePipeline(
             // - For each detector bubble: the text_bubble region(s) inside it (6% padding clamped)
             // - If a bubble has no text_bubble inside it: the bubble box inset 4%
             // - Free-text regions cropped directly
-            val cropBoxes = ArrayList<List<Float>>()
+            // Each crop carries the detector confidence of the region it was cut from, so a
+            // reading dropped downstream can name the detection it came from.
+            val cropBoxes = ArrayList<Pair<List<Float>, Float>>()
             for (bubble in detectorBubbles) {
                 val innerTexts = detectorTextBubbles.filter {
                     DetectorPostProcess.containsCenter(bubble.box, it.box)
                 }
                 if (innerTexts.isNotEmpty()) {
                     for (tr in innerTexts) {
-                        cropBoxes.add(padBoxClamped(tr.box, 0.06f))
+                        cropBoxes.add(padBoxClamped(tr.box, 0.06f) to tr.score)
                     }
                 } else {
-                    cropBoxes.add(insetBoxClamped(bubble.box, 0.04f))
+                    cropBoxes.add(insetBoxClamped(bubble.box, 0.04f) to bubble.score)
                 }
             }
             for (free in detectorFloating) {
-                cropBoxes.add(clampBox(free.box))
+                cropBoxes.add(clampBox(free.box) to free.score)
             }
 
             if (cropBoxes.isEmpty()) {
@@ -337,7 +340,7 @@ class PagePipeline(
                 val ocrStartMs = System.currentTimeMillis()
                 val vlmEntries = ArrayList<BubbleTextMerger.VlmEntry>(cropBoxes.size)
                 try {
-                    for (cropBox in cropBoxes) {
+                    for ((cropBox, cropScore) in cropBoxes) {
                         val x1 = (cropBox[0] * workingBmp.width).toInt().coerceIn(0, (workingBmp.width - 1).coerceAtLeast(0))
                         val y1 = (cropBox[1] * workingBmp.height).toInt().coerceIn(0, (workingBmp.height - 1).coerceAtLeast(0))
                         val x2 = (cropBox[2] * workingBmp.width).toInt().coerceIn(x1 + 1, workingBmp.width)
@@ -355,7 +358,8 @@ class PagePipeline(
                             BubbleTextMerger.VlmEntry(
                                 text = text,
                                 box = cropBox,
-                                vertical = cropH > cropW
+                                vertical = cropH > cropW,
+                                score = cropScore
                             )
                         )
                     }
@@ -379,7 +383,7 @@ class PagePipeline(
                     srcWidth = workingBmp.width,
                     srcHeight = workingBmp.height
                 )
-                val merged = BubbleTextMerger.merge(
+                val assembly = BubbleTextMerger.mergeWithDrops(
                     bubbles = detectorBubbles,
                     vlm = anchored.entries,
                     textBubbles = detectorTextBubbles,
@@ -387,7 +391,12 @@ class PagePipeline(
                     enclosures = pageEnclosures,
                     srcWidth = workingBmp.width,
                     srcHeight = workingBmp.height
-                ).filter { it.text.isNotBlank() }
+                )
+                // The blank strip stays, but every unit it removes is named in the run log
+                // below: a text-less merged unit is a detected region that will never reach
+                // the sidecar, and the reason must say which sub-step lost it.
+                val stripped = BubbleTextMerger.stripBlankUnits(assembly.merged)
+                val merged = stripped.kept
 
                 val placedFromDetector = merged.count { it.source == BubbleTextMerger.SOURCE_DETECTOR }
                 bubbles = TextClassifier.classifyAll(
@@ -429,6 +438,19 @@ class PagePipeline(
                                 " y${(region.box[1] * 100).toInt()}..${(region.box[3] * 100).toInt()}%" +
                                 " (score ${String.format(java.util.Locale.US, "%.2f", region.score)})"
                         }
+                    )
+                }
+
+                for (drop in assembly.drops + stripped.dropped) {
+                    val score = drop.score?.let {
+                        String.format(java.util.Locale.US, "%.2f", it)
+                    } ?: "unknown"
+                    RunLogger.logPageEvent(
+                        context, currentPage.jobId, currentPage.pageIndex, "DETECT_DROP",
+                        "Detected text dropped during assembly, absent from the sidecar: " +
+                            "x${(drop.box[0] * 100).toInt()}..${(drop.box[2] * 100).toInt()}%" +
+                            " y${(drop.box[1] * 100).toInt()}..${(drop.box[3] * 100).toInt()}%" +
+                            " (score $score): ${drop.reason}"
                     )
                 }
 
@@ -595,6 +617,18 @@ class PagePipeline(
                     bubbles.forEach { b ->
                         if (b.translated.isNotBlank()) {
                             RunLogger.logPageEvent(context, currentPage.jobId, currentPage.pageIndex, "TRANSLATE_ITEM", "  #${b.id}: \"${b.text.replace("\n", " ")}\" -> \"${b.translated.replace("\n", " ")}\"")
+                        }
+                    }
+                    bubbles.forEach { b ->
+                        if (b.isNonBalloon) return@forEach
+                        val loss = TranslationLineAudit.audit(b.id, b.text, b.translated)
+                        if (loss != null) {
+                            RunLogger.logPageEvent(
+                                context, currentPage.jobId, currentPage.pageIndex, "TRANSLATE_LINES",
+                                "Bubble #${loss.unitId}: source carries ${loss.sourceLines} text line(s) but " +
+                                    "translation carries ${loss.translatedLines} — " +
+                                    "${loss.lostLines} line(s) unaccounted for"
+                            )
                         }
                     }
                     currentPage = currentPage.copy(

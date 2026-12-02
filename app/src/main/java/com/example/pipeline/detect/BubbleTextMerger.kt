@@ -25,7 +25,9 @@ object BubbleTextMerger {
         val text: String,
         /** Normalized [x1, y1, x2, y2]. */
         val box: List<Float>,
-        val vertical: Boolean = false
+        val vertical: Boolean = false,
+        /** Detector confidence for the crop this reading came from, when the caller knows it. */
+        val score: Float? = null
     )
 
     /** A bubble ready for wiping and typesetting. */
@@ -34,11 +36,41 @@ object BubbleTextMerger {
         val text: String,
         val vertical: Boolean,
         /** `detector` = geometry from ONNX, `floating` = text outside any detected bubble. */
-        val source: String
+        val source: String,
+        /** Best-known detector confidence for this unit's geometry or reading. */
+        val score: Float? = null
     )
 
     const val SOURCE_DETECTOR = "detector"
     const val SOURCE_FLOATING = "floating"
+
+    /**
+     * Why a reading never became (part of) a unit. Short stable phrases: the run log prints
+     * them verbatim next to the drop's box and score, so a later reader can tell which
+     * assembly sub-step lost the text.
+     */
+    const val DROP_BLANK_FLOATING = "blank reading outside any bubble"
+    const val DROP_BLANK_IN_BUBBLE = "blank reading inside a bubble"
+    const val DROP_BLANK_UNIT = "merged unit carries no text"
+
+    /** A detected reading that reached no merged unit. Never constructed silently. */
+    data class DroppedEntry(
+        val box: List<Float>,
+        val score: Float?,
+        val reason: String
+    )
+
+    /** The merge output plus one record per reading that left no text in it. */
+    data class MergeResult(
+        val merged: List<MergedBubble>,
+        val drops: List<DroppedEntry>
+    )
+
+    /** Merged units split into survivors and units dropped for carrying no text. */
+    data class UnitPartition(
+        val kept: List<MergedBubble>,
+        val dropped: List<DroppedEntry>
+    )
 
     /**
      * Aspect ratio beyond which a text block's shape alone decides direction.
@@ -52,12 +84,8 @@ object BubbleTextMerger {
     /**
      * Build the final bubble list.
      *
-     * @param bubbles     detector bubble regions (geometry authority)
-     * @param vlm         text regions from the vision slot
-     * @param textBubbles detector `text_bubble` regions — used purely to read text direction
-     * @param floating    detector `text_free` regions, used to re-anchor text lying on the art
-     * @param srcWidth    source image width, needed to compare aspect ratios in real pixels
-     * @param srcHeight   source image height
+     * Drop records are discarded; prefer [mergeWithDrops] whenever the caller must account
+     * for every reading.
      */
     fun merge(
         bubbles: List<DetectedRegion>,
@@ -67,11 +95,36 @@ object BubbleTextMerger {
         enclosures: List<com.example.pipeline.wipe.EnclosureMap.Enclosure> = emptyList(),
         srcWidth: Int,
         srcHeight: Int
-    ): List<MergedBubble> {
-        if (bubbles.isEmpty() && vlm.isEmpty()) return emptyList()
+    ): List<MergedBubble> =
+        mergeWithDrops(bubbles, vlm, textBubbles, floating, enclosures, srcWidth, srcHeight).merged
+
+    /**
+     * Build the final bubble list, accounting for every reading.
+     *
+     * Every entry in [vlm] either lands text in [MergeResult.merged] or is named in
+     * [MergeResult.drops] with its box, score, and reason — nothing leaves silently.
+     *
+     * @param bubbles     detector bubble regions (geometry authority)
+     * @param vlm         text regions from the vision slot
+     * @param textBubbles detector `text_bubble` regions — used purely to read text direction
+     * @param floating    detector `text_free` regions, used to re-anchor text lying on the art
+     * @param srcWidth    source image width, needed to compare aspect ratios in real pixels
+     * @param srcHeight   source image height
+     */
+    fun mergeWithDrops(
+        bubbles: List<DetectedRegion>,
+        vlm: List<VlmEntry>,
+        textBubbles: List<DetectedRegion> = emptyList(),
+        floating: List<DetectedRegion> = emptyList(),
+        enclosures: List<com.example.pipeline.wipe.EnclosureMap.Enclosure> = emptyList(),
+        srcWidth: Int,
+        srcHeight: Int
+    ): MergeResult {
+        if (bubbles.isEmpty() && vlm.isEmpty()) return MergeResult(emptyList(), emptyList())
 
         val consumed = BooleanArray(vlm.size)
         val merged = ArrayList<MergedBubble>(bubbles.size + vlm.size)
+        val drops = ArrayList<DroppedEntry>()
 
         // 1. Every detected bubble becomes an output region. Text is attached when the vision
         //    slot produced something inside it. A bubble that matched no text is still returned
@@ -91,6 +144,12 @@ object BubbleTextMerger {
                 .sortedWith(DetectorPostProcess.readingOrderComparator { it.second.box })
                 .map { it.second }
 
+            // Blank readings matched here are consumed — they never reach the floating path —
+            // so name them now: their boxes would otherwise vanish without a trace.
+            for (blank in ordered) {
+                if (blank.text.isBlank()) drops += DroppedEntry(blank.box, blank.score, DROP_BLANK_IN_BUBBLE)
+            }
+
             // Direction comes from the TEXT's own shape. Using the bubble outline instead is a
             // trap: one of the three real bubbles is 327x387px (taller than wide) yet holds two
             // horizontal lines, so bubble aspect would flip it to vertical and corrupt the type.
@@ -107,7 +166,8 @@ object BubbleTextMerger {
                     srcHeight = srcHeight,
                     fallback = ordered.isNotEmpty() && ordered.count { it.vertical } * 2 > ordered.size
                 ),
-                source = SOURCE_DETECTOR
+                source = SOURCE_DETECTOR,
+                score = bubble.score
             )
         }
 
@@ -121,7 +181,10 @@ object BubbleTextMerger {
         //    SOURCE_DETECTOR with the enclosure's bounding box so the existing wipe machinery handles it.
         for ((index, entry) in vlm.withIndex()) {
             if (consumed[index]) continue
-            if (entry.text.isBlank()) continue
+            if (entry.text.isBlank()) {
+                drops += DroppedEntry(entry.box, entry.score, DROP_BLANK_FLOATING)
+                continue
+            }
 
             val anchor = floating
                 .filter { DetectorPostProcess.iou(it.box, entry.box) >= FREE_TEXT_ANCHOR_IOU }
@@ -154,7 +217,8 @@ object BubbleTextMerger {
                         box = box,
                         text = entry.text,
                         vertical = inferOrientation(listOf(box), srcWidth, srcHeight, entry.vertical),
-                        source = BubbleTextMerger.SOURCE_FLOATING
+                        source = BubbleTextMerger.SOURCE_FLOATING,
+                        score = anchor.score
                     )
                     continue
                 }
@@ -210,7 +274,8 @@ object BubbleTextMerger {
                         srcHeight = srcHeight,
                         fallback = entry.vertical
                     ),
-                    source = SOURCE_DETECTOR
+                    source = SOURCE_DETECTOR,
+                    score = anchor?.score ?: entry.score
                 )
             } else {
                 merged += MergedBubble(
@@ -223,12 +288,36 @@ object BubbleTextMerger {
                         srcHeight = srcHeight,
                         fallback = entry.vertical
                     ),
-                    source = SOURCE_FLOATING
+                    source = SOURCE_FLOATING,
+                    score = anchor?.score ?: entry.score
                 )
             }
         }
 
-        return merged.sortedWith(DetectorPostProcess.readingOrderComparator { it.box })
+        return MergeResult(
+            merged.sortedWith(DetectorPostProcess.readingOrderComparator { it.box }),
+            drops
+        )
+    }
+
+    /**
+     * Split merged output into units that carry text and units that carry none.
+     *
+     * Only the bubble path can emit a text-less unit (a detected bubble nobody could read);
+     * the floating path never emits one. Callers that discard the text-less units must log
+     * [UnitPartition.dropped] — filtering them silently re-opens the assembly gap.
+     */
+    fun stripBlankUnits(merged: List<MergedBubble>): UnitPartition {
+        val kept = ArrayList<MergedBubble>(merged.size)
+        val dropped = ArrayList<DroppedEntry>()
+        for (unit in merged) {
+            if (unit.text.isNotBlank()) {
+                kept += unit
+            } else {
+                dropped += DroppedEntry(unit.box, unit.score, DROP_BLANK_UNIT)
+            }
+        }
+        return UnitPartition(kept, dropped)
     }
 
     /**
