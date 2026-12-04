@@ -25,6 +25,9 @@ import kotlinx.coroutines.withContext
 object MaskWiper {
     private const val TAG = "MaskWiper"
 
+    /** Render-proof hook: per-unit gate dumps for the last wipe, or null. */
+    @Volatile var onWipeDecisions: ((List<WipeGate.DecisionDump>) -> Unit)? = null
+
     /** The tier a wipe will actually use, for logs and render proofs. */
     fun resolvedTier(context: Context): WipeTier {
         val manager = InpaintModelManager.getInstance(context)
@@ -118,6 +121,10 @@ object MaskWiper {
             }.getOrNull()
         } else null
         val decisions = active.map { WipeGate.decideUnitWipe(srcPx, erase, w, h, it, map, coverages.getValue(it)) }
+        onWipeDecisions?.let { hook ->
+            val byId = active.associateBy { it.id }
+            hook(decisions.mapNotNull { d -> byId[d.unitId]?.let { WipeGate.decisionDump(srcPx, erase, w, h, it, map, d) } })
+        }
         val unrenderable = decisions
             .filterIsInstance<WipeGate.UnitWipe.Unrenderable>()
             .mapTo(HashSet()) { it.unitId }

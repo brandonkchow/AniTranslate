@@ -181,6 +181,14 @@ object WipeGate {
     const val MAX_UNCOVERED_INK_PIXELS = 10
 
     /**
+     * Letter-mask coverage at or above which a partially covered unit may
+     * widen inside its adopted enclosure when no ink belongs to another
+     * enclosure. Separator measured on the trial set (ANIT7): dialogue
+     * units 0.53..0.98, outside-ink falsifier fixture 0.41.
+     */
+    const val MIN_WIDEN_MASK_COVERAGE = 0.50f
+
+    /**
      * Fraction of the unit box an edge-touching dark component must
      * span on either axis to count as wall rather than letters. The
      * fixture walls run 89-100% of the box on an axis while the
@@ -332,29 +340,121 @@ object WipeGate {
         val (x1, y1, x2, y2) = boxPx(b, w, h)
         val ink = interiorInkMask(original, w, h, b)
         var minX = w; var minY = h; var maxX = -1; var maxY = -1
+        var eMinX = w; var eMinY = h; var eMaxX = -1; var eMaxY = -1
         var outside = 0
+        var foreign = 0
         for (y in y1 until y2) for (x in x1 until x2) {
             val p = y * w + x
             if (!ink[p]) continue
             if (x < minX) minX = x; if (x > maxX) maxX = x
             if (y < minY) minY = y; if (y > maxY) maxY = y
-            if (map.enclosureIds[p] != enclosure.id) outside++
+            val id = map.enclosureIds[p]
+            if (id == enclosure.id) {
+                if (x < eMinX) eMinX = x; if (x > eMaxX) eMaxX = x
+                if (y < eMinY) eMinY = y; if (y > eMaxY) eMaxY = y
+            } else {
+                outside++
+                if (id != 0) foreign++
+            }
         }
         if (maxX < 0) return UnitWipe.AsMasked(b.id, coverage)
-        if (outside > 0) {
+        val eb = enclosure.pixelBounds
+        var beyondBounds = 0
+        for (y in y1 until y2) for (x in x1 until x2) {
+            val p = y * w + x
+            if (ink[p] && map.enclosureIds[p] != enclosure.id &&
+                (x < eb[0] || x > eb[2] || y < eb[1] || y > eb[3])
+            ) beyondBounds++
+        }
+        // Measured on the Bleach trial set (ANIT7, 90 units): real dialogue
+        // units carry large unenclosed ink counts because colour-page paper
+        // components merge across panels, so the adopted enclosure is
+        // panel-sized and glyph tagging inside it is partial. The widened
+        // fill only ever recolours adopted-enclosure pixels, so unenclosed
+        // ink inside the enclosure bounds is not erased by widening. What
+        // must never widen: ink in a *different* enclosure beyond speckle
+        // (a second balloon in the box), ink beyond the adopted enclosure's
+        // bounds (past the measured boundary — the outside-ink falsifier
+        // fixture, whose ink sits past its wall), or a unit the letter
+        // mask barely sees (trial dialogue 0.53..0.98; that fixture's
+        // blocked shape is caught by the bounds test at any coverage).
+        if (outside > 0 && !(foreign <= MAX_UNCOVERED_INK_PIXELS && beyondBounds == 0 &&
+                coverage >= MIN_WIDEN_MASK_COVERAGE)
+        ) {
             return UnitWipe.Unrenderable(
                 b.id, coverage,
-                "$outside ink pixel(s) outside the balloon boundary"
+                "$outside ink pixel(s) outside the balloon boundary" +
+                    if (foreign > 0) " ($foreign in another enclosure)" else ""
             )
         }
-        val eb = enclosure.pixelBounds
+        // The rect follows enclosed ink, not all ink: unenclosed art at the
+        // box periphery must not expand the fill past the text it serves.
+        val rMinX = if (eMaxX >= 0) eMinX else minX
+        val rMinY = if (eMaxX >= 0) eMinY else minY
+        val rMaxX = if (eMaxX >= 0) eMaxX else maxX
+        val rMaxY = if (eMaxX >= 0) eMaxY else maxY
         val rect = WipeRect(
-            maxOf(minX - 1, x1, eb[0], 0),
-            maxOf(minY - 1, y1, eb[1], 0),
-            minOf(maxX + 2, x2, eb[2] + 1, w),
-            minOf(maxY + 2, y2, eb[3] + 1, h)
+            maxOf(rMinX - 1, x1, eb[0], 0),
+            maxOf(rMinY - 1, y1, eb[1], 0),
+            minOf(rMaxX + 2, x2, eb[2] + 1, w),
+            minOf(rMaxY + 2, y2, eb[3] + 1, h)
         )
         return UnitWipe.Widened(b.id, coverage, rect, enclosure.id)
+    }
+
+    /** Measured gate inputs for one unit, for render-run dumps. */
+    data class DecisionDump(
+        val unitId: Int, val coverage: Float, val uncovered: Int, val totalInk: Int,
+        val outside: Int, val enclosureId: Int, val decision: String, val reason: String,
+        val inkByEnclosure: String = "", val enclosureBounds: String = "", val enclosureArea: Int = -1,
+        val residueRisk: Int = -1, val outsideBeyondRect: Int = -1
+    )
+
+    /** Dump row for [decision]: the numbers the gate saw, not a re-derivation. */
+    fun decisionDump(
+        original: IntArray, erase: BooleanArray, w: Int, h: Int, b: Bubble,
+        map: EnclosureMap?, decision: UnitWipe
+    ): DecisionDump {
+        val ink = interiorInkMask(original, w, h, b)
+        var total = 0; var uncovered = 0
+        for (p in ink.indices) if (ink[p]) { total++; if (!erase[p]) uncovered++ }
+        val enclosure = map?.takeIf { it.width == w && it.height == h }?.findEnclosureForBox(b.box)
+        var outside = -1
+        if (enclosure != null && map != null) {
+            outside = 0
+            for (p in ink.indices) if (ink[p] && map.enclosureIds[p] != enclosure.id) outside++
+        }
+        val (kind, reason) = when (decision) {
+            is UnitWipe.AsMasked -> "AsMasked" to ""
+            is UnitWipe.Widened -> "Widened" to "enclosure=${decision.enclosureId}"
+            is UnitWipe.Unrenderable -> "Unrenderable" to decision.reason
+        }
+        val inkByEnclosure = if (map != null && map.width == w && map.height == h) {
+            val counts = HashMap<Int, Int>()
+            for (p in ink.indices) if (ink[p]) counts[map.enclosureIds[p]] = (counts[map.enclosureIds[p]] ?: 0) + 1
+            counts.entries.sortedByDescending { it.value }.take(4)
+                .joinToString(",") { "${it.key}:${it.value}" }
+        } else ""
+        var residueRisk = -1; var outsideBeyondRect = -1
+        if (enclosure != null && map != null && map.width == w && map.height == h) {
+            var mnx = w; var mny = h; var mxx = -1; var myy = -1
+            for (y in 0 until h) for (x in 0 until w) {
+                val p = y * w + x
+                if (ink[p] && map.enclosureIds[p] == enclosure.id) {
+                    if (x < mnx) mnx = x; if (x > mxx) mxx = x
+                    if (y < mny) mny = y; if (y > myy) myy = y
+                }
+            }
+            residueRisk = 0; outsideBeyondRect = 0
+            for (y in 0 until h) for (x in 0 until w) {
+                val p = y * w + x
+                if (!ink[p] || map.enclosureIds[p] == enclosure.id) continue
+                if (!erase[p]) residueRisk++
+                if (mxx >= 0 && (x < mnx || x > mxx || y < mny || y > myy)) outsideBeyondRect++
+            }
+        }
+        return DecisionDump(b.id, decision.coverage, uncovered, total, outside, enclosure?.id ?: -1, kind, reason, inkByEnclosure,
+            enclosure?.normalizedBounds?.joinToString(",") ?: "", enclosure?.area ?: -1, residueRisk, outsideBeyondRect)
     }
 
     /**

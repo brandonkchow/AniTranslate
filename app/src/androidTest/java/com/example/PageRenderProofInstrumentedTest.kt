@@ -151,10 +151,23 @@ class PageRenderProofInstrumentedTest {
                     pageDecisions[bubbleId] = obj
                 }
             }
+            com.example.pipeline.wipe.MaskWiper.onWipeDecisions = { dumps ->
+                val arr = JSONArray()
+                for (d in dumps) arr.put(JSONObject()
+                    .put("unitId", d.unitId).put("coverage", d.coverage.toDouble())
+                    .put("uncovered", d.uncovered).put("totalInk", d.totalInk)
+                    .put("outside", d.outside).put("enclosureId", d.enclosureId)
+                    .put("decision", d.decision).put("reason", d.reason)
+                    .put("inkByEnclosure", d.inkByEnclosure)
+                    .put("enclosureBounds", d.enclosureBounds).put("enclosureArea", d.enclosureArea)
+                    .put("residueRisk", d.residueRisk).put("outsideBeyondRect", d.outsideBeyondRect))
+                File(outDir, "wipe_decisions_${page.id}.json").writeText(arr.toString(1))
+            }
             val result = try {
                 runBlocking { pipeline.processPage(page) { } }
             } finally {
                 Typesetter.onLayoutDecided = null
+                com.example.pipeline.wipe.MaskWiper.onWipeDecisions = null
             }
             val rec = JSONObject()
                 .put("page", name).put("status", result.status.name)
