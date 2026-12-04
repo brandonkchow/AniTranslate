@@ -160,7 +160,8 @@ class PageRenderProofInstrumentedTest {
                     .put("decision", d.decision).put("reason", d.reason)
                     .put("inkByEnclosure", d.inkByEnclosure)
                     .put("enclosureBounds", d.enclosureBounds).put("enclosureArea", d.enclosureArea)
-                    .put("residueRisk", d.residueRisk).put("outsideBeyondRect", d.outsideBeyondRect))
+                    .put("residueRisk", d.residueRisk).put("outsideBeyondRect", d.outsideBeyondRect)
+                    .put("foreign", d.foreign).put("beyondBounds", d.beyondBounds))
                 File(outDir, "wipe_decisions_${page.id}.json").writeText(arr.toString(1))
             }
             val result = try {

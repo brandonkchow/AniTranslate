@@ -101,21 +101,22 @@ class WipeCoverageTest {
 
     @Test
     fun inkInSecondBalloonStaysUnrenderableAtHighCoverage() {
-        // ANIT7: two walled balloons side by side, one unit box covering
-        // both, the mask covering most ink in both. Ink belonging to a
-        // different enclosure than the adopted one blocks widening at any
-        // coverage — widening would claim a second balloon's text.
+        // ANIT7: a walled panel holding a walled balloon. The unit box
+        // covers panel ink plus balloon ink; the adopted enclosure is the
+        // panel (most probes land there), so the balloon's ink is foreign
+        // yet inside the panel bounds — only the foreign-ink check can
+        // block this shape. Removing that check makes this test widen.
         val px = IntArray(w * h) { white }
         fun wallRect(x1: Int, y1: Int, x2: Int, y2: Int) {
             for (x in x1..x2) { px[y1 * w + x] = black; px[y2 * w + x] = black }
             for (y in y1..y2) { px[y * w + x1] = black; px[y * w + x2] = black }
         }
-        wallRect(5, 10, 45, 89)
-        wallRect(55, 10, 95, 89)
-        fill(px, 15, 40, 35, 60)
-        fill(px, 65, 40, 85, 60)
-        val unit = Bubble(7, "text", listOf(0.05f, 0.30f, 0.95f, 0.70f))
-        val erase = eraseCovering(15, 40, 75, 60)
+        wallRect(5, 5, 95, 95)
+        wallRect(15, 25, 45, 75)
+        fill(px, 22, 40, 38, 60)
+        fill(px, 60, 40, 85, 60)
+        val unit = Bubble(7, "text", listOf(0.10f, 0.30f, 0.90f, 0.70f))
+        val erase = eraseCovering(22, 40, 70, 60)
         val map = mapOf(px)
         assertTrue("fixture must measure two enclosures", map.enclosures.size >= 2)
 
