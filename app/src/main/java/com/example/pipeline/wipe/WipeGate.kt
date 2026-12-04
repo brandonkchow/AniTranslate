@@ -338,15 +338,7 @@ object WipeGate {
         }
         val (x1, y1, x2, y2) = boxPx(b, w, h)
         val ink = interiorInkMask(original, w, h, b)
-        // The box vote adopts nothing when a box mostly sits on open paper
-        // or its enclosure dwarfs it (panel-sized enclosures, ANIT7 Loop 3:
-        // 17 of 90 trial units). The unit's own ink is the stronger claim:
-        // when one enclosure holds at least half the ink in the box, adopt
-        // it and let the same foreign/bounds/coverage checks below decide.
-        // Ink that is mostly unenclosed (floating text, sheet labels)
-        // adopts nothing and stays blocked.
         val enclosure = map.findEnclosureForBox(b.box)
-            ?: inkPluralityEnclosure(map, ink, x1, y1, x2, y2)
             ?: return UnitWipe.Unrenderable(b.id, coverage, "unit sits outside every measured enclosure")
         var minX = w; var minY = h; var maxX = -1; var maxY = -1
         var eMinX = w; var eMinY = h; var eMaxX = -1; var eMaxY = -1
@@ -416,25 +408,6 @@ object WipeGate {
         return UnitWipe.Widened(b.id, coverage, rect, enclosure.id)
     }
 
-    /** The enclosure holding at least half the ink in the box, if any. */
-    private fun inkPluralityEnclosure(
-        map: EnclosureMap, ink: BooleanArray, x1: Int, y1: Int, x2: Int, y2: Int
-    ): EnclosureMap.Enclosure? {
-        val counts = HashMap<Int, Int>()
-        var total = 0
-        for (y in y1 until y2) for (x in x1 until x2) {
-            val p = y * map.width + x
-            if (!ink[p]) continue
-            total++
-            val id = map.enclosureIds[p]
-            if (id > 0) counts[id] = (counts[id] ?: 0) + 1
-        }
-        if (total == 0) return null
-        val best = counts.maxByOrNull { it.value } ?: return null
-        if (best.value * 2 < total) return null
-        return map.enclosures.getOrNull(best.key - 1)
-    }
-
     /** Measured gate inputs for one unit, for render-run dumps. */
     data class DecisionDump(
         val unitId: Int, val coverage: Float, val uncovered: Int, val totalInk: Int,
@@ -452,12 +425,7 @@ object WipeGate {
         val ink = interiorInkMask(original, w, h, b)
         var total = 0; var uncovered = 0
         for (p in ink.indices) if (ink[p]) { total++; if (!erase[p]) uncovered++ }
-        val enclosure = map?.takeIf { it.width == w && it.height == h }?.let { m ->
-            m.findEnclosureForBox(b.box) ?: run {
-                val (bx1, by1, bx2, by2) = boxPx(b, w, h)
-                inkPluralityEnclosure(m, ink, bx1, by1, bx2, by2)
-            }
-        }
+        val enclosure = map?.takeIf { it.width == w && it.height == h }?.findEnclosureForBox(b.box)
         var outside = -1
         if (enclosure != null && map != null) {
             outside = 0

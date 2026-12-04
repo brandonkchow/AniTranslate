@@ -124,43 +124,59 @@ class WipeCoverageTest {
         assertTrue("ink in a second balloon must flag: $decision", decision is WipeGate.UnitWipe.Unrenderable)
     }
 
-    @Test
-    fun inkPluralityAdoptsWhenBoxVoteAdoptsNothing() {
-        // ANIT7 Loop 3: a balloon at the left of the page; the unit box
-        // starts inside it and runs across open paper, so the box centre
-        // and its paper-probe vote adopt nothing. All of the unit's ink
-        // sits inside the balloon, so the ink plurality adopts it and
-        // the partial cover widens.
+    // L-shaped wall: the interior is enclosed, but its bounds' top-right
+    // notch is open paper (border-connected), so a glyph there measures
+    // unenclosed yet inside the bounds — the real-page shape behind the
+    // bounds fraction.
+    private fun notchedPage(): IntArray {
         val px = IntArray(w * h) { white }
-        for (x in 10..45) { px[10 * w + x] = black; px[89 * w + x] = black }
-        for (y in 10..89) { px[y * w + 10] = black; px[y * w + 45] = black }
-        fill(px, 32, 40, 42, 56)
-        val unit = Bubble(7, "text", listOf(0.30f, 0.30f, 0.98f, 0.70f))
-        val erase = eraseCovering(32, 40, 37, 56)
-        val map = mapOf(px)
-        assertTrue(
-            "fixture must defeat the box vote",
-            map.findEnclosureForBox(unit.box) == null
-        )
-
-        val decision = WipeGate.decideUnitWipe(px, erase, w, h, unit, map)
-        assertTrue("ink plurality must adopt and widen: $decision", decision is WipeGate.UnitWipe.Widened)
+        for (x in 10..35) px[10 * w + x] = black
+        for (x in 10..60) px[60 * w + x] = black
+        for (x in 35..60) px[35 * w + x] = black
+        for (y in 10..60) px[y * w + 10] = black
+        for (y in 10..60) px[y * w + 60] = black
+        for (y in 10..35) px[y * w + 35] = black
+        return px
     }
 
     @Test
-    fun mostlyUnenclosedInkAdoptsNothingAndStaysBlocked() {
-        // ANIT7 Loop 3 falsifier: most of the unit's ink sits on open
-        // paper beside the balloon — floating text. The ink plurality
-        // adopts nothing, so the unit stays blocked.
-        val px = walledPage()
-        fill(px, 30, 40, 34, 60)
-        fill(px, 92, 40, 96, 60)
-        val unit = Bubble(7, "text", listOf(0.20f, 0.30f, 0.98f, 0.70f))
-        val erase = eraseCovering(30, 40, 34, 60)
+    fun boundsFractionWidensWhenMostOutsideInkStaysInsideBounds() {
+        // ANIT7 Loop 3: 168px of outside ink is a glyph in the notch
+        // (inside the bounds), 36px sits past the right wall.
+        // beyond/outside = 18%: the bounds fraction widens where the
+        // old speckle cap (10px) blocked. Reverting the fraction to
+        // the speckle cap turns this test red.
+        val px = notchedPage()
+        fill(px, 20, 40, 35, 52)
+        fill(px, 43, 15, 57, 27)
+        fill(px, 70, 40, 73, 52)
+        val unit = Bubble(7, "text", listOf(0.10f, 0.10f, 0.80f, 0.60f))
+        val erase = eraseCovering(20, 40, 35, 52)
+        for (y in 15 until 27) for (x in 43 until 57) erase[y * w + x] = true
         val map = mapOf(px)
+        assertEquals("fixture must measure one enclosure", 1, map.enclosures.size)
 
         val decision = WipeGate.decideUnitWipe(px, erase, w, h, unit, map)
-        assertTrue("mostly unenclosed ink must flag: $decision", decision is WipeGate.UnitWipe.Unrenderable)
+        assertTrue("bounds fraction must widen: $decision", decision is WipeGate.UnitWipe.Widened)
+    }
+
+    @Test
+    fun boundsFractionBlocksWhenMostOutsideInkIsPastBounds() {
+        // Same shape with the past-wall block widened: 72px beyond the
+        // bounds against 168px inside them (beyond/outside = 30%) —
+        // the fraction blocks it.
+        val px = notchedPage()
+        fill(px, 20, 40, 35, 52)
+        fill(px, 43, 15, 57, 27)
+        fill(px, 70, 40, 76, 52)
+        val unit = Bubble(7, "text", listOf(0.10f, 0.10f, 0.80f, 0.60f))
+        val erase = eraseCovering(20, 40, 35, 52)
+        for (y in 15 until 27) for (x in 43 until 57) erase[y * w + x] = true
+        val map = mapOf(px)
+        assertEquals("fixture must measure one enclosure", 1, map.enclosures.size)
+
+        val decision = WipeGate.decideUnitWipe(px, erase, w, h, unit, map)
+        assertTrue("mostly past-bounds ink must flag: $decision", decision is WipeGate.UnitWipe.Unrenderable)
     }
 
     @Test
