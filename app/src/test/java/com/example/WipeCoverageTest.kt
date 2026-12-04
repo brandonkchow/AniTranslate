@@ -125,6 +125,45 @@ class WipeCoverageTest {
     }
 
     @Test
+    fun inkPluralityAdoptsWhenBoxVoteAdoptsNothing() {
+        // ANIT7 Loop 3: a balloon at the left of the page; the unit box
+        // starts inside it and runs across open paper, so the box centre
+        // and its paper-probe vote adopt nothing. All of the unit's ink
+        // sits inside the balloon, so the ink plurality adopts it and
+        // the partial cover widens.
+        val px = IntArray(w * h) { white }
+        for (x in 10..45) { px[10 * w + x] = black; px[89 * w + x] = black }
+        for (y in 10..89) { px[y * w + 10] = black; px[y * w + 45] = black }
+        fill(px, 32, 40, 42, 56)
+        val unit = Bubble(7, "text", listOf(0.30f, 0.30f, 0.98f, 0.70f))
+        val erase = eraseCovering(32, 40, 37, 56)
+        val map = mapOf(px)
+        assertTrue(
+            "fixture must defeat the box vote",
+            map.findEnclosureForBox(unit.box) == null
+        )
+
+        val decision = WipeGate.decideUnitWipe(px, erase, w, h, unit, map)
+        assertTrue("ink plurality must adopt and widen: $decision", decision is WipeGate.UnitWipe.Widened)
+    }
+
+    @Test
+    fun mostlyUnenclosedInkAdoptsNothingAndStaysBlocked() {
+        // ANIT7 Loop 3 falsifier: most of the unit's ink sits on open
+        // paper beside the balloon — floating text. The ink plurality
+        // adopts nothing, so the unit stays blocked.
+        val px = walledPage()
+        fill(px, 30, 40, 34, 60)
+        fill(px, 92, 40, 96, 60)
+        val unit = Bubble(7, "text", listOf(0.20f, 0.30f, 0.98f, 0.70f))
+        val erase = eraseCovering(30, 40, 34, 60)
+        val map = mapOf(px)
+
+        val decision = WipeGate.decideUnitWipe(px, erase, w, h, unit, map)
+        assertTrue("mostly unenclosed ink must flag: $decision", decision is WipeGate.UnitWipe.Unrenderable)
+    }
+
+    @Test
     fun wallInsideBoxMeasuresFullCoverAndWipesAsMasked() {
         // The unit box 5..50 x 5..50 straddles the balloon's top-left
         // corner, so the wall runs through the box. Letters 20..40 x

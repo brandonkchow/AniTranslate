@@ -333,13 +333,21 @@ object WipeGate {
         if (map == null) {
             return UnitWipe.Unrenderable(b.id, coverage, "no measured enclosure to widen inside")
         }
-        val enclosure = map.findEnclosureForBox(b.box)
-            ?: return UnitWipe.Unrenderable(b.id, coverage, "unit sits outside every measured enclosure")
         if (map.width != w || map.height != h || map.enclosureIds.size != w * h) {
             return UnitWipe.Unrenderable(b.id, coverage, "enclosure map does not match the page size")
         }
         val (x1, y1, x2, y2) = boxPx(b, w, h)
         val ink = interiorInkMask(original, w, h, b)
+        // The box vote adopts nothing when a box mostly sits on open paper
+        // or its enclosure dwarfs it (panel-sized enclosures, ANIT7 Loop 3:
+        // 17 of 90 trial units). The unit's own ink is the stronger claim:
+        // when one enclosure holds at least half the ink in the box, adopt
+        // it and let the same foreign/bounds/coverage checks below decide.
+        // Ink that is mostly unenclosed (floating text, sheet labels)
+        // adopts nothing and stays blocked.
+        val enclosure = map.findEnclosureForBox(b.box)
+            ?: inkPluralityEnclosure(map, ink, x1, y1, x2, y2)
+            ?: return UnitWipe.Unrenderable(b.id, coverage, "unit sits outside every measured enclosure")
         var minX = w; var minY = h; var maxX = -1; var maxY = -1
         var eMinX = w; var eMinY = h; var eMaxX = -1; var eMaxY = -1
         var outside = 0
@@ -375,15 +383,16 @@ object WipeGate {
         // ink inside the enclosure bounds is not erased by widening. What
         // Must never widen: ink in a *different* enclosure beyond speckle
         // (a second balloon in the box), ink beyond the adopted enclosure's
-        // bounds beyond speckle (past the measured boundary — the
-        // outside-ink falsifier fixture, whose ink sits past its wall), a
+        // bounds beyond a speckle or a quarter of the outside ink (past
+        // the measured boundary — the outside-ink falsifier fixture, whose
+        // outside ink sits entirely past its wall), a
         // unit with no enclosed ink at all, or one the letter mask barely
         // sees. The coverage floor is a residue guard, not a separator:
         // trial dialogue that widened cleanly measured 0.53..0.98, and
         // units below the floor stay blocked until a later loop measures
         // their residue directly.
         if (outside > 0 && !(foreign <= MAX_UNCOVERED_INK_PIXELS &&
-                beyondBounds <= MAX_UNCOVERED_INK_PIXELS && eMaxX >= 0 &&
+                beyondBounds <= maxOf(MAX_UNCOVERED_INK_PIXELS, outside / 4) && eMaxX >= 0 &&
                 coverage >= MIN_WIDEN_MASK_COVERAGE)
         ) {
             return UnitWipe.Unrenderable(
@@ -407,6 +416,25 @@ object WipeGate {
         return UnitWipe.Widened(b.id, coverage, rect, enclosure.id)
     }
 
+    /** The enclosure holding at least half the ink in the box, if any. */
+    private fun inkPluralityEnclosure(
+        map: EnclosureMap, ink: BooleanArray, x1: Int, y1: Int, x2: Int, y2: Int
+    ): EnclosureMap.Enclosure? {
+        val counts = HashMap<Int, Int>()
+        var total = 0
+        for (y in y1 until y2) for (x in x1 until x2) {
+            val p = y * map.width + x
+            if (!ink[p]) continue
+            total++
+            val id = map.enclosureIds[p]
+            if (id > 0) counts[id] = (counts[id] ?: 0) + 1
+        }
+        if (total == 0) return null
+        val best = counts.maxByOrNull { it.value } ?: return null
+        if (best.value * 2 < total) return null
+        return map.enclosures.getOrNull(best.key - 1)
+    }
+
     /** Measured gate inputs for one unit, for render-run dumps. */
     data class DecisionDump(
         val unitId: Int, val coverage: Float, val uncovered: Int, val totalInk: Int,
@@ -424,7 +452,12 @@ object WipeGate {
         val ink = interiorInkMask(original, w, h, b)
         var total = 0; var uncovered = 0
         for (p in ink.indices) if (ink[p]) { total++; if (!erase[p]) uncovered++ }
-        val enclosure = map?.takeIf { it.width == w && it.height == h }?.findEnclosureForBox(b.box)
+        val enclosure = map?.takeIf { it.width == w && it.height == h }?.let { m ->
+            m.findEnclosureForBox(b.box) ?: run {
+                val (bx1, by1, bx2, by2) = boxPx(b, w, h)
+                inkPluralityEnclosure(m, ink, bx1, by1, bx2, by2)
+            }
+        }
         var outside = -1
         if (enclosure != null && map != null) {
             outside = 0
