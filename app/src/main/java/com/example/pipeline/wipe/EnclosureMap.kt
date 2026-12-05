@@ -173,31 +173,88 @@ class EnclosureMap private constructor(
         private const val MIN_TEXT_INK = 10
 
         /**
+         * Mouth-plug the page edges: a maximal paper run along a page edge
+         * whose two ends both touch dark (wall) pixels is the open mouth of
+         * a balloon the page boundary clips. Marking the run itself as wall
+         * closes the mouth, so the run's interior measures as an enclosure;
+         * anything still open past the plug is margin and drains as usual.
+         * Runs reaching a page corner are left alone: plugging both edges of
+         * a corner pocket could enclose margin background. No new
+         * thresholds: the plugged interior must still pass
+         * [MIN_ENCLOSURE_PAPER], [MIN_TEXT_INK] and the adoption guards in
+         * [findEnclosureForBox] like any walled balloon.
+         */
+        private fun plugEdgeMouths(paper: BooleanArray, width: Int, height: Int) {
+            // Top and bottom rows.
+            for (y in listOf(0, height - 1)) {
+                var x = 0
+                while (x < width) {
+                    if (!paper[y * width + x]) {
+                        x++
+                        continue
+                    }
+                    var end = x
+                    while (end < width && paper[y * width + end]) end++
+                    if (x > 0 && end < width &&
+                        !paper[y * width + x - 1] && !paper[y * width + end]
+                    ) {
+                        for (px in x until end) paper[y * width + px] = false
+                    }
+                    x = end
+                }
+            }
+            // Left and right columns.
+            for (x in listOf(0, width - 1)) {
+                var y = 0
+                while (y < height) {
+                    if (!paper[y * width + x]) {
+                        y++
+                        continue
+                    }
+                    var end = y
+                    while (end < height && paper[end * width + x]) end++
+                    if (y > 0 && end < height &&
+                        !paper[(y - 1) * width + x] && !paper[end * width + x]
+                    ) {
+                        for (py in y until end) paper[py * width + x] = false
+                    }
+                    y = end
+                }
+            }
+        }
+
+        /**
          * Analyze full-page luminance and build an [EnclosureMap].
          *
          * @param luminance row-major float array of luminance values, length `width * height`.
          * @param width image width in pixels.
          * @param height image height in pixels.
+         * @param sealPageEdges when true (the default), wall-flanked paper
+         *   runs along the page edges are plugged as wall before measuring,
+         *   so a balloon clipped by the page boundary keeps its interior
+         *   instead of draining it into the margins (ANIT12 measured 14 of
+         *   17 no-enclosure trial units as exactly this edge-drain shape).
+         *   Margins still drain to id 0 as unsealed, so other units'
+         *   foreign-ink counts are untouched. Pass false only to reproduce
+         *   the historical drain behaviour in tests.
          */
-        fun build(luminance: FloatArray, width: Int, height: Int, sealPageEdges: Boolean = false): EnclosureMap {
+        fun build(luminance: FloatArray, width: Int, height: Int, sealPageEdges: Boolean = true): EnclosureMap {
             val count = width * height
             require(count > 0) { "page must not be empty" }
             require(luminance.size >= count) { "need $count luminance values, got ${luminance.size}" }
 
             val paper = BooleanArray(count) { luminance[it] >= EnclosedInterior.PAPER_LUMINANCE }
+            if (sealPageEdges) plugEdgeMouths(paper, width, height)
             val borderPaper = BooleanArray(count)
             val queue = IntArray(count)
             var head = 0
             var tail = 0
 
             // 1. Mark paper connected to the page borders as open background / margins.
-            //    With sealPageEdges, the page edge itself acts as a closing wall: a balloon
-            //    clipped by the page top has no wall there in the image, so the border flood
-            //    would otherwise drain its interior into the margins and it would measure no
-            //    enclosure at all (page-6 top bubbles, BACKLOG:711). Sealed, every paper
-            //    component is a candidate enclosure; the size and ink guards in
-            //    findEnclosureForBox keep the page-margin component from being adopted.
-            if (!sealPageEdges) {
+            //    Sealed mouth-plugs (above) already closed the wall-flanked edge
+            //    runs, so a clipped balloon's interior is walled on every side
+            //    and survives this flood; unsealed, it drains here exactly as
+            //    before (page-6 top bubbles, BACKLOG:711).
             for (x in 0 until width) {
                 if (paper[x] && !borderPaper[x]) {
                     borderPaper[x] = true
@@ -220,7 +277,6 @@ class EnclosureMap private constructor(
                     borderPaper[rightIdx] = true
                     queue[tail++] = rightIdx
                 }
-            }
             }
 
             val dxs = intArrayOf(1, -1, 0, 0)

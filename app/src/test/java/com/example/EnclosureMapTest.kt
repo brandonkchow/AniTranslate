@@ -101,13 +101,50 @@ class EnclosureMapTest {
         val box = listOf(22f / w, 2f / h, 38f / w, 23f / h)
         // Unsealed: the interior drains through the missing top wall into the
         // page margins, so no enclosure is measured (BACKLOG:711 mechanism).
-        assertNull(EnclosureMap.build(lum, w, h).findEnclosureForBox(box))
-        // Sealed: the page edge closes the bubble and its own interior wins
-        // over the page-margin component.
-        val sealed = EnclosureMap.build(lum, w, h, sealPageEdges = true)
+        assertNull(EnclosureMap.build(lum, w, h, sealPageEdges = false).findEnclosureForBox(box))
+        // Sealed (the default since ANIT12: 14 of 17 no-enclosure trial units
+        // measured as this edge-drain shape): the page edge closes the bubble
+        // and its own interior wins over the page-margin component.
+        val sealed = EnclosureMap.build(lum, w, h)
         val enc = sealed.findEnclosureForBox(box)
         assertNotNull(enc)
         assertTrue(enc!!.area < w * h / 2)
+    }
+
+    @Test
+    fun `open text with no walls adopts nothing sealed or unsealed`() {
+        val w = 200
+        val h = 200
+        // Whole page is open paper with one text-ink block and no walls at
+        // all (the pg005-u9 trial shape taken to the limit: not even a broken
+        // wall). The whole page is one sealed component but every pixel of it
+        // is margin paper, so the carve leaves nothing and no enclosure is
+        // registered in either mode.
+        val lum = FloatArray(w * h) { 1.0f }
+        for (y in 95..105) for (x in 95..105) lum[y * w + x] = 0f
+
+        val box = listOf(90f / w, 90f / h, 110f / w, 110f / h)
+        assertNull(EnclosureMap.build(lum, w, h, sealPageEdges = false).findEnclosureForBox(box))
+        assertNull(EnclosureMap.build(lum, w, h).findEnclosureForBox(box))
+    }
+
+    @Test
+    fun `corner pocket with ink adopts nothing sealed or unsealed`() {
+        val w = 100
+        val h = 100
+        // Margin pocket in the top-left corner: walls on its right (x=20)
+        // and bottom (y=60), open along the top and left page edges, with
+        // text-like ink inside. Plugging corner runs would enclose margin
+        // background around real ink and measure a fake balloon, so corner
+        // runs are never plugged: the pocket drains in both modes.
+        val lum = FloatArray(w * h) { 1.0f }
+        for (y in 0..60) lum[y * w + 20] = 0f
+        for (x in 0..20) lum[60 * w + x] = 0f
+        for (y in 20..29) for (x in 5..14) lum[y * w + x] = 0f
+
+        val box = listOf(2f / w, 2f / h, 18f / w, 58f / h)
+        assertNull(EnclosureMap.build(lum, w, h, sealPageEdges = false).findEnclosureForBox(box))
+        assertNull(EnclosureMap.build(lum, w, h).findEnclosureForBox(box))
     }
 
     @Test
